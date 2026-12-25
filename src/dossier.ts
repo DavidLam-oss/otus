@@ -30,6 +30,7 @@ export interface DossierImageEntry {
   exportedPath: string | null;
   croppedPath: string | null;
   redactedBoxCount: number;
+  exportSkippedReason?: string;
 }
 
 export interface DossierResult {
@@ -199,6 +200,7 @@ export class DossierBuilder {
       let exportedPath: string | null = null;
       let croppedPath: string | null = null;
       let redactedBoxCount = 0;
+      let exportSkippedReason: string | undefined;
 
       if (opts.exportImages) {
         const fullOut = path.join(imagesDir, `${idxStr}_${hhmm}_full.png`);
@@ -212,7 +214,8 @@ export class DossierBuilder {
             if (cropRes.ok) croppedPath = cropOut;
           }
         } else {
-          console.warn(`[DossierBuilder] 跳过快照 ${snap.id} 导出（fail-closed）：${fullRes.error}`);
+          exportSkippedReason = fullRes.error || "打码导出失败";
+          console.warn(`[DossierBuilder] 跳过快照 ${snap.id} 导出（fail-closed）：${exportSkippedReason}`);
         }
       }
 
@@ -228,7 +231,8 @@ export class DossierBuilder {
         sourcePath: snap.filePath,
         exportedPath,
         croppedPath,
-        redactedBoxCount
+        redactedBoxCount,
+        exportSkippedReason
       });
     }
 
@@ -311,6 +315,8 @@ export class DossierBuilder {
         if (im.exportedPath) {
           mdLines.push(`- 发布版：![](images/${path.basename(im.exportedPath)})`);
           if (im.croppedPath) mdLines.push(`- 裁窗版：![](images/${path.basename(im.croppedPath)})`);
+        } else if (im.exportSkippedReason) {
+          mdLines.push(`- ⚠️ 发布版已跳过（fail-closed）：因打码失败未导出发布图（${im.exportSkippedReason}）`);
         }
         mdLines.push(`- 原始全屏：\`${im.sourcePath}\` (\`${im.snapshotId}\`)`);
         mdLines.push("");

@@ -818,6 +818,19 @@ export class ActivityStore {
   }
 
   // Events
+  public hasGitCommitEvent(repoPath: string, hash: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found FROM activity_events
+         WHERE kind = 'git_commit'
+           AND json_extract(data, '$.repoPath') = ?
+           AND json_extract(data, '$.hash') = ?
+         LIMIT 1`
+      )
+      .get(repoPath, hash) as any;
+    return !!row;
+  }
+
   public insertEvent(sessionId: string, event: { timestamp: number; kind: string; appName?: string | null; data?: Record<string, any> }): void {
     const id = `ev_${crypto.randomUUID()}`;
     const now = Date.now();

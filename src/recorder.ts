@@ -1076,19 +1076,36 @@ export class ActivityRecorderService {
         fullText = redactSensitiveText(joinedRaw).redacted.trim();
 
         // 标记单行敏感命中与多行 PRIVATE_KEY 块覆盖的所有行
+        // 避免代码编辑器中出现的 regex 字面量（无 END）把下半屏全部误模糊：
+        //   - 若存在配对 END：覆盖 BEGIN..END 全部行；
+        //   - 若无配对 END：仅对 BEGIN 行本身及其紧邻的 base64 密文行打码。
         let inPrivateKeyBlock = false;
-        for (const entry of lineEntries) {
+        let hasClosingEnd = false;
+        for (let i = 0; i < lineEntries.length; i++) {
+          const entry = lineEntries[i];
           const isBegin = /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(entry.text);
           const isEnd = /-----END [A-Z ]*PRIVATE KEY-----/.test(entry.text);
-          if (isBegin) inPrivateKeyBlock = true;
+          if (isBegin && !inPrivateKeyBlock) {
+            inPrivateKeyBlock = true;
+            hasClosingEnd = lineEntries.slice(i + 1).some((l) => /-----END [A-Z ]*PRIVATE KEY-----/.test(l.text));
+          }
 
           if (inPrivateKeyBlock) {
-            if (entry.box) {
-              const [x, y, w, h] = entry.box;
-              sensitiveBoxes.push({ kind: "PRIVATE_KEY", x, y, w, h });
+            const looksLikeKeyBody = /^[A-Za-z0-9+/=]{16,}$/.test(entry.text.trim());
+            if (isBegin || isEnd || hasClosingEnd || looksLikeKeyBody) {
+              if (entry.box) {
+                const [x, y, w, h] = entry.box;
+                sensitiveBoxes.push({ kind: "PRIVATE_KEY", x, y, w, h });
+              }
+              if (isEnd) {
+                inPrivateKeyBlock = false;
+                hasClosingEnd = false;
+              }
+              continue;
             }
-            if (isEnd) inPrivateKeyBlock = false;
-            continue;
+            // 无配对 END 且遇到非密文行（如代码/正则字面量），提前闭合块
+            inPrivateKeyBlock = false;
+            hasClosingEnd = false;
           }
 
           const { hits } = redactSensitiveText(entry.text);
@@ -1168,7 +1185,10 @@ export class ActivityRecorderService {
             const [hash, ctStr, ...subjectRest] = parts;
             const subject = subjectRest.join("\t");
             const dedupKey = `${repoPath}:${hash}`;
-            if (this.recordedGitCommits.has(dedupKey)) continue;
+            if (this.recordedGitCommits.has(dedupKey) || this.store.hasGitCommitEvent(repoPath, hash)) {
+              this.recordedGitCommits.add(dedupKey);
+              continue;
+            }
             this.recordedGitCommits.add(dedupKey);
             const files = lines.slice(1).join(" ").trim();
             this.store.insertEvent(sess.id, {
