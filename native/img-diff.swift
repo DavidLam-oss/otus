@@ -8,8 +8,8 @@ let GRID_COLS = 8
 let GRID_ROWS = 5
 let TILE_W = THUMB_W / GRID_COLS
 let TILE_H = THUMB_H / GRID_ROWS
-// 顶部菜单栏极窄条（时钟/网速微变区）在局部网格检测时忽略
-let MENU_BAR_SKIP_Y = 6
+// 顶部菜单栏极窄条（约 2.2%，对应 1600px 屏上 ~35px，仅跳过时钟/网速微变区）
+let MENU_BAR_SKIP_Y = 2
 
 func getThumbnail(path: String) -> [UInt8]? {
     guard let img = NSImage(contentsOfFile: path) else { return nil }

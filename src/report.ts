@@ -193,24 +193,32 @@ export class ReportRenderer {
     const liveFilteredCount = dayIr?.stats?.filteredCount ?? Math.max(0, liveSessionCount - liveAnalyzedCount);
     const liveThemeCount = dayIr?.stats?.clusterCount ?? finalThemesMap.size;
 
-    const liveAppDurations = new Map<string, number>();
-    for (const sess of allSessions) {
-      const perApp = this.store.perAppDurationsForSession(sess.id, this.config.idleThresholdMs);
-      if (perApp.size > 0) {
-        for (const [app, ms] of perApp.entries()) {
-          if (!isUserApp(app)) continue;
-          liveAppDurations.set(app, (liveAppDurations.get(app) || 0) + ms);
-        }
-      } else {
-        const app = firstUserApp(sess.appNames);
-        if (isUserApp(app)) {
-          liveAppDurations.set(app, (liveAppDurations.get(app) || 0) + (sess.durationMs || 0));
+    // 优先使用 dayIr.stats.topApps 保持单一口径；缺失时回退实时计算
+    let liveTopAppName: string;
+    let liveTopAppMins: number;
+    if (dayIr?.stats?.topApps && dayIr.stats.topApps.length > 0) {
+      liveTopAppName = dayIr.stats.topApps[0].app;
+      liveTopAppMins = dayIr.stats.topApps[0].minutes;
+    } else {
+      const liveAppDurations = new Map<string, number>();
+      for (const sess of allSessions) {
+        const perApp = this.store.perAppDurationsForSession(sess.id, this.config.idleThresholdMs);
+        if (perApp.size > 0) {
+          for (const [app, ms] of perApp.entries()) {
+            if (!isUserApp(app)) continue;
+            liveAppDurations.set(app, (liveAppDurations.get(app) || 0) + ms);
+          }
+        } else {
+          const app = firstUserApp(sess.appNames);
+          if (isUserApp(app)) {
+            liveAppDurations.set(app, (liveAppDurations.get(app) || 0) + effectiveDurMs(sess));
+          }
         }
       }
+      const liveTopAppEntry = [...liveAppDurations.entries()].sort((a, b) => b[1] - a[1])[0];
+      liveTopAppName = liveTopAppEntry ? liveTopAppEntry[0] : (stats.topApps?.[0]?.app || "Desktop");
+      liveTopAppMins = liveTopAppEntry ? Math.round(liveTopAppEntry[1] / 60000) : (stats.topApps?.[0]?.minutes || 0);
     }
-    const liveTopAppEntry = [...liveAppDurations.entries()].sort((a, b) => b[1] - a[1])[0];
-    const liveTopAppName = liveTopAppEntry ? liveTopAppEntry[0] : (stats.topApps?.[0]?.app || "Desktop");
-    const liveTopAppMins = liveTopAppEntry ? Math.round(liveTopAppEntry[1] / 60000) : (stats.topApps?.[0]?.minutes || 0);
 
     const efficiencyPct = liveSessionCount > 0 ? Math.round((liveAnalyzedCount / liveSessionCount) * 100) : (stats.sessionCount > 0 ? Math.round(((stats.analyzedCount || 0) / stats.sessionCount) * 100) : 100);
 

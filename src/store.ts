@@ -865,7 +865,7 @@ export class ActivityStore {
       });
     } else if (event.kind === "git_commit" && event.data?.subject) {
       this.upsertFtsEntry({
-        entityType: "session",
+        entityType: "git_commit",
         entityId: id,
         sessionId,
         snapshotId: "",
@@ -1176,7 +1176,7 @@ export class ActivityStore {
    * FTS 索引故障绝不允许阻断主采集流程，失败仅告警并可通过 `otus reindex` 补齐。
    */
   public upsertFtsEntry(entry: {
-    entityType: "session" | "ocr" | "browser" | "memory_note" | "window";
+    entityType: "session" | "ocr" | "browser" | "memory_note" | "window" | "git_commit";
     entityId: string;
     sessionId: string;
     snapshotId: string;
@@ -1254,10 +1254,10 @@ export class ActivityStore {
         indexed++;
       }
 
-      // 3. 高信号事件（browser_visit / window_title）
+      // 3. 高信号事件（browser_visit / window_title / git_commit）
       const events = this.db.prepare(`
         SELECT id, session_id, timestamp, kind, app_name, data
-        FROM activity_events WHERE kind IN ('browser_visit', 'window_title')
+        FROM activity_events WHERE kind IN ('browser_visit', 'window_title', 'git_commit')
       `).all() as any[];
       for (const ev of events) {
         const d = safeJsonParse<any>(ev.data, {});
@@ -1266,6 +1266,13 @@ export class ActivityStore {
           indexed++;
         } else if (ev.kind === "window_title" && d.title) {
           insert.run("window", ev.id, ev.session_id, "", ev.timestamp, ev.app_name || "", "", d.title, "");
+          indexed++;
+        } else if (ev.kind === "git_commit" && d.subject) {
+          insert.run(
+            "git_commit", ev.id, ev.session_id, "", ev.timestamp, "Git",
+            String(d.repo || ""), `${d.repo || ""} ${d.hash || ""} ${d.subject}`.trim(),
+            String(d.files || "")
+          );
           indexed++;
         }
       }
@@ -1357,14 +1364,15 @@ export class ActivityStore {
       }
     }
 
-    // 1–2 字短词或 FTS 无结果时回退 LIKE 子串匹配
+    // 1–2 字短词或 FTS 无结果时回退 LIKE 子串匹配（转义 % / _ / \）
     if (hits.length === 0) {
-      const likePat = `%${q}%`;
+      const escaped = q.replace(/[\\%_]/g, (m) => `\\${m}`);
+      const likePat = `%${escaped}%`;
       hits = this.db.prepare(`
         SELECT entity_type, session_id, snapshot_id, timestamp, app_name, project, title, body,
                1.0 AS score
         FROM memory_fts
-        WHERE (title LIKE ? OR body LIKE ? OR project LIKE ? OR app_name LIKE ?) ${extraSql}
+        WHERE (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\' OR project LIKE ? ESCAPE '\\' OR app_name LIKE ? ESCAPE '\\') ${extraSql}
         ORDER BY timestamp DESC
         LIMIT ?
       `).all(likePat, likePat, likePat, likePat, ...extraParams, fetchLimit) as any[];
@@ -1400,9 +1408,11 @@ export class ActivityStore {
       };
       existing.matchedTypes.add(h.entity_type);
       if (h.entity_type === "browser" && h.body.startsWith("http")) existing.urls.add(h.body);
-      if (!existing.snapshotId && h.snapshot_id) existing.snapshotId = h.snapshot_id;
       if (!existing.bestSnippet || h.score > existing.score) {
         existing.bestSnippet = makeSnippet(h.title || "", h.body || "");
+        if (h.snapshot_id) existing.snapshotId = h.snapshot_id;
+      } else if (!existing.snapshotId && h.snapshot_id) {
+        existing.snapshotId = h.snapshot_id;
       }
       existing.score = Math.max(existing.score, h.score);
       grouped.set(h.session_id, existing);
@@ -1469,16 +1479,26 @@ export class ActivityStore {
   } | null {
     const session = this.getSession(sessionId);
     if (!session) return null;
-    const events = this.listEvents(sessionId, 1000);
-    const browserVisits = events
-      .filter((e) => e.kind === "browser_visit" && e.data?.url)
-      .map((e) => ({ timestamp: e.timestamp, url: String(e.data.url), title: String(e.data.title || ""), appName: e.appName }));
-    const windowTitles = events
-      .filter((e) => e.kind === "window_title" && e.data?.title)
-      .map((e) => ({ timestamp: e.timestamp, title: String(e.data.title), source: String(e.data.source || "unknown"), appName: e.appName }));
-    const ocrFrames = this.listOcrForSession(sessionId, 200);
-    const memoryNotes = this.listMemoryNotes({ sessionId, limit: 100 });
-    const snapshots = this.listSnapshotsForSession(sessionId, 200);
+    // 对高信号事件直接 SQL 按 kind 过滤，避免长会话 >1000 混合事件截断丢掉尾部访问/标题
+    const eventRows = this.db.prepare(`
+      SELECT timestamp, kind, app_name, data
+      FROM activity_events
+      WHERE session_id = ? AND kind IN ('browser_visit', 'window_title')
+      ORDER BY timestamp ASC
+    `).all(sessionId) as any[];
+    const browserVisits: Array<{ timestamp: number; url: string; title: string; appName: string | null }> = [];
+    const windowTitles: Array<{ timestamp: number; title: string; source: string; appName: string | null }> = [];
+    for (const r of eventRows) {
+      const d = safeJsonParse<any>(r.data, {});
+      if (r.kind === "browser_visit" && d.url) {
+        browserVisits.push({ timestamp: r.timestamp, url: String(d.url), title: String(d.title || ""), appName: r.app_name });
+      } else if (r.kind === "window_title" && d.title) {
+        windowTitles.push({ timestamp: r.timestamp, title: String(d.title), source: String(d.source || "unknown"), appName: r.app_name });
+      }
+    }
+    const ocrFrames = this.listOcrForSession(sessionId, 500);
+    const memoryNotes = this.listMemoryNotes({ sessionId, limit: 200 });
+    const snapshots = this.listSnapshotsForSession(sessionId, 500);
     return { session, browserVisits, windowTitles, ocrFrames, memoryNotes, snapshots };
   }
 

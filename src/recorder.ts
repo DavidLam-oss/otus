@@ -1,4 +1,4 @@
-import { spawn, execSync, ChildProcess } from "node:child_process";
+import { spawn, execSync, execFileSync, ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -116,6 +116,9 @@ export class ActivityRecorderService {
   private browserBuffer: string = "";
   private browserResolvers: Array<(v: { ok: boolean; out?: string; code?: number; error?: string }) => void> = [];
   private browserRestartTimer: NodeJS.Timeout | null = null;
+  private browserInFlight: boolean = false;
+  // 已入库的 git commit 键（repoPath:hash），避免相邻会话重叠窗口重复插入
+  private recordedGitCommits: Set<string> = new Set();
 
   private ocrBinPath: string = "";
   private inputMonitorBinPath: string = "";
@@ -390,7 +393,10 @@ export class ActivityRecorderService {
     compile("browser-tab.swift", this.browserTabBinPath);
     compile("img-diff.swift", this.imgDiffBinPath);
     compile("display-focus.swift", this.displayFocusBinPath);
-    compile("redact-image.swift", this.redactImageBinPath);
+    // otus-redact-image 仅在缺失时编译，避免运行期反复重编重签扰动 TCC
+    if (!fs.existsSync(this.redactImageBinPath) && fs.existsSync(path.join(nativeDir, "redact-image.swift"))) {
+      compile("redact-image.swift", this.redactImageBinPath);
+    }
 
     // 构建 window-title 的 .app bundle：先 compile 到 app 内 MacOS 路径，再补 Info.plist 并签名整个 bundle。
     const wtSrc = path.join(nativeDir, "window-title.swift");
@@ -897,10 +903,9 @@ export class ActivityRecorderService {
         return;
       }
 
-      // 2.1 原生三级图像差分过滤（对齐 Alma 的 isDuplicate 实现）
-      //   ① 32-bin 归一化灰度直方图 + 巴氏距离：捕捉整体亮度分布变化
-      //   ② 像素级容差比对（160x90 缩略图）：过滤光标闪烁、时钟跳秒、抗锯齿抖动等局部微变
-      // 只有两级都判定为「变化」时才保留快照，同样豁免心跳触发
+      // 2.1 原生三级图像差分过滤（对齐 Alma + 8×5 局部网格最大差分）
+      // 同样豁免心跳触发；有变化时解析 stdout 中的 diffPct 供关键帧晋升与 Dossier 精选配图使用
+      let diffPct: number | null = null;
       if (
         !isHeartbeat &&
         this.prevSnapshotPath &&
@@ -908,16 +913,29 @@ export class ActivityRecorderService {
         fs.existsSync(this.imgDiffBinPath)
       ) {
         try {
-          // otus-diff 退出码 0 代表画面高度相似 (duplicate)，退出码 1 代表有显著画面变化 (changed)
-          execSync(
-            `"${this.imgDiffBinPath}" "${this.prevSnapshotPath}" "${tmpPath}" ` +
-              `${this.config.histogramChangeThreshold} ${this.config.pixelDiffThreshold} ${this.config.pixelTolerance} ${this.config.tiledDiffThreshold}`,
-            { stdio: "pipe" }
+          // otus-diff 退出码 0 代表高度相似 (duplicate)，退出码 1 代表有显著画面变化 (changed)
+          execFileSync(
+            this.imgDiffBinPath,
+            [
+              this.prevSnapshotPath,
+              tmpPath,
+              String(this.config.histogramChangeThreshold),
+              String(this.config.pixelDiffThreshold),
+              String(this.config.pixelTolerance),
+              String(this.config.tiledDiffThreshold)
+            ],
+            { stdio: "pipe", encoding: "utf-8" }
           );
           fs.unlinkSync(tmpPath);
           return;
-        } catch {
-          // 退出码非 0 说明检测到实质画面变动，正常进入后续持久化与识别流程
+        } catch (diffErr: any) {
+          // 退出码非 0 说明检测到实质画面变动，解析 diffPct
+          const out = String(diffErr?.stdout || "");
+          const m = /^changed:([0-9.]+)/.exec(out.trim());
+          if (m) {
+            const parsed = Number(m[1]);
+            if (Number.isFinite(parsed)) diffPct = Math.max(0, Math.min(1, parsed));
+          }
           // 方案 B：记录"画面实质变化"时间，供长任务活跃判定使用
           this.lastVisualActivityAt = Date.now();
         }
@@ -962,7 +980,8 @@ export class ActivityRecorderService {
         trigger,
         appName: frontmostSnap.appName,
         windowTitle,
-        hashHex
+        hashHex,
+        diffPct
       });
 
       // 4.1 同步写一条 window_title 事件（非浏览器 App），供分析与报告层读取窗口上下文。
@@ -1020,65 +1039,101 @@ export class ActivityRecorderService {
     if (!fs.existsSync(this.ocrBinPath)) return;
     try {
       const langs = this.config.ocrLanguages.join(",");
-      const rawOut = execSync(`"${this.ocrBinPath}" "${imgPath}" "${langs}" --json`, {
+      const rawOut = execFileSync(this.ocrBinPath, [imgPath, langs, "--json"], {
         encoding: "utf-8",
         maxBuffer: 10 * 1024 * 1024
       }).trim();
 
-      let fullText = rawOut;
-      const sensitiveBoxes: Array<{ kind: string; x: number; y: number; w: number; h: number }> = [];
-
-      try {
-        const parsed = JSON.parse(rawOut) as {
-          text?: string;
-          lines?: Array<{ text?: string; box?: [number, number, number, number] }>;
-        };
-        if (parsed && Array.isArray(parsed.lines)) {
-          const safeLines: string[] = [];
-          for (const line of parsed.lines) {
-            const lineText = String(line?.text || "");
-            if (!lineText) continue;
-            const { redacted, hits } = redactSensitiveText(lineText);
-            safeLines.push(redacted);
-            const hitKinds = Object.keys(hits);
-            if (hitKinds.length > 0 && Array.isArray(line.box) && line.box.length === 4) {
-              const [x, y, w, h] = line.box;
-              sensitiveBoxes.push({ kind: hitKinds[0], x, y, w, h });
-            }
-          }
-          fullText = safeLines.join("\n").trim();
-        } else if (typeof parsed?.text === "string") {
-          fullText = redactSensitiveText(parsed.text).redacted.trim();
-        }
-      } catch {
-        // 兼容旧版纯文本 otus-ocr 输出
-        fullText = redactSensitiveText(rawOut).redacted.trim();
-      }
-
-      if (sensitiveBoxes.length > 0) {
-        this.store.setSnapshotSensitiveBoxes(snapId, sensitiveBoxes);
-        console.log(`[ActivityRecorder] Redacted ${sensitiveBoxes.length} sensitive box(es) in snapshot ${snapId}`);
-      }
-
-      if (fullText && fullText.length > 5) {
-        this.store.insertOcrFrame(snapId, sessionId, fullText);
-      }
+      this.processOcrOutput(snapId, sessionId, rawOut);
     } catch (err) {
       console.error("[ActivityRecorder] OCR failed for snapshot:", snapId, err);
     }
   }
 
   /**
+   * 处理 OCR 输出：
+   *   1) 文本层始终对「完整多行原文」做脱敏（确保跨行 PRIVATE_KEY 等正则100%生效）；
+   *   2) 坐标层同时定位单行命中与多行私钥块覆盖的所有行 boundingBox。
+   */
+  public processOcrOutput(snapId: string, sessionId: string, rawOut: string): { text: string; sensitiveBoxes: Array<{ kind: string; x: number; y: number; w: number; h: number }> } {
+    let fullText = "";
+    const sensitiveBoxes: Array<{ kind: string; x: number; y: number; w: number; h: number }> = [];
+
+    try {
+      const parsed = JSON.parse(rawOut) as {
+        text?: string;
+        lines?: Array<{ text?: string; box?: [number, number, number, number] }>;
+      };
+      if (parsed && Array.isArray(parsed.lines)) {
+        const lineEntries = parsed.lines
+          .map((l) => ({
+            text: String(l?.text || ""),
+            box: Array.isArray(l?.box) && l.box.length === 4 ? (l.box as [number, number, number, number]) : null
+          }))
+          .filter((l) => l.text.length > 0);
+
+        const joinedRaw = lineEntries.map((l) => l.text).join("\n");
+        fullText = redactSensitiveText(joinedRaw).redacted.trim();
+
+        // 标记单行敏感命中与多行 PRIVATE_KEY 块覆盖的所有行
+        let inPrivateKeyBlock = false;
+        for (const entry of lineEntries) {
+          const isBegin = /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(entry.text);
+          const isEnd = /-----END [A-Z ]*PRIVATE KEY-----/.test(entry.text);
+          if (isBegin) inPrivateKeyBlock = true;
+
+          if (inPrivateKeyBlock) {
+            if (entry.box) {
+              const [x, y, w, h] = entry.box;
+              sensitiveBoxes.push({ kind: "PRIVATE_KEY", x, y, w, h });
+            }
+            if (isEnd) inPrivateKeyBlock = false;
+            continue;
+          }
+
+          const { hits } = redactSensitiveText(entry.text);
+          const hitKinds = Object.keys(hits);
+          if (hitKinds.length > 0 && entry.box) {
+            const [x, y, w, h] = entry.box;
+            sensitiveBoxes.push({ kind: hitKinds.join("+"), x, y, w, h });
+          }
+        }
+      } else if (typeof parsed?.text === "string") {
+        fullText = redactSensitiveText(parsed.text).redacted.trim();
+      } else {
+        fullText = redactSensitiveText(rawOut).redacted.trim();
+      }
+    } catch {
+      fullText = redactSensitiveText(rawOut).redacted.trim();
+    }
+
+    if (sensitiveBoxes.length > 0) {
+      this.store.setSnapshotSensitiveBoxes(snapId, sensitiveBoxes);
+      console.log(`[ActivityRecorder] Redacted ${sensitiveBoxes.length} sensitive box(es) in snapshot ${snapId}`);
+    }
+
+    if (fullText && fullText.length > 5) {
+      this.store.insertOcrFrame(snapId, sessionId, fullText);
+    }
+
+    return { text: fullText, sensitiveBoxes };
+  }
+
+  /**
    * 确定性 Git Commit 信号采集：仅在会话闭合时检查 gitWatchRoots 下
    * `.git/logs/HEAD` 在本次会话时间窗内有更新的仓库（零后台轮询开销）。
+   * - 使用 execFileSync 参数数组杜绝命令注入；
+   * - 使用 %x09 真正输出 Tab 分隔符；
+   * - 按 (repoPath, hash) 跨会话去重，避免重叠窗口重复插入。
    */
-  private collectGitCommitsForSession(sess: ActivitySession): void {
+  public collectGitCommitsForSession(sess: ActivitySession): number {
     const roots = this.config.gitWatchRoots || [];
-    if (roots.length === 0) return;
+    if (roots.length === 0) return 0;
     const sinceMs = sess.startedAt - 60_000;
     const untilMs = (sess.endedAt ?? Date.now()) + 10_000;
     const sinceSec = Math.floor(sinceMs / 1000);
     const untilSec = Math.ceil(untilMs / 1000);
+    let inserted = 0;
 
     for (const root of roots) {
       if (!fs.existsSync(root)) continue;
@@ -1087,18 +1142,22 @@ export class ActivityRecorderService {
       for (const ent of entries) {
         if (!ent.isDirectory()) continue;
         const repoPath = path.join(root, ent.name);
-        const headLog = path.join(repoPath, ".git", "logs", "HEAD");
+        const gitPath = path.join(repoPath, ".git");
         try {
-          if (!fs.existsSync(headLog)) continue;
-          const mtime = fs.statSync(headLog).mtimeMs;
-          if (mtime < sinceMs) continue;
-          const branch = execSync(`git -C "${repoPath}" rev-parse --abbrev-ref HEAD`, {
+          if (!fs.existsSync(gitPath)) continue;
+          const headLog = path.join(gitPath, "logs", "HEAD");
+          if (fs.existsSync(headLog)) {
+            const mtime = fs.statSync(headLog).mtimeMs;
+            if (mtime < sinceMs) continue;
+          }
+          const branch = execFileSync("git", ["-C", repoPath, "rev-parse", "--abbrev-ref", "HEAD"], {
             encoding: "utf-8",
             timeout: 1500,
             stdio: ["ignore", "pipe", "ignore"]
           }).trim();
-          const logOut = execSync(
-            `git -C "${repoPath}" log --since=${sinceSec} --until=${untilSec} --pretty=format:"%h\t%ct\t%s" --shortstat -n 20`,
+          const logOut = execFileSync(
+            "git",
+            ["-C", repoPath, "log", `--since=${sinceSec}`, `--until=${untilSec}`, "--pretty=format:%h%x09%ct%x09%s", "--shortstat", "-n", "20"],
             { encoding: "utf-8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }
           ).trim();
           if (!logOut) continue;
@@ -1106,7 +1165,11 @@ export class ActivityRecorderService {
             const lines = block.trim().split("\n");
             const parts = lines[0].split("\t");
             if (parts.length < 3) continue;
-            const [hash, ctStr, subject] = parts;
+            const [hash, ctStr, ...subjectRest] = parts;
+            const subject = subjectRest.join("\t");
+            const dedupKey = `${repoPath}:${hash}`;
+            if (this.recordedGitCommits.has(dedupKey)) continue;
+            this.recordedGitCommits.add(dedupKey);
             const files = lines.slice(1).join(" ").trim();
             this.store.insertEvent(sess.id, {
               timestamp: Number(ctStr) * 1000 || Date.now(),
@@ -1121,10 +1184,12 @@ export class ActivityRecorderService {
                 files
               }
             });
+            inserted++;
           }
         } catch {}
       }
     }
+    return inserted;
   }
 
   // 浏览器穿透（常驻 NSAppleScript 通道：stdin base64 脚本 -> stdout JSON 回复）
@@ -1179,21 +1244,35 @@ export class ActivityRecorderService {
     if (!this.browserTabProc || !this.browserTabProc.stdin) {
       return Promise.resolve({ ok: false, error: "helper_not_running" });
     }
+    // 单飞行锁：native/browser-tab.swift 是单线程同步执行 NSAppleScript，
+    // 并发排队会导致串联超时与响应错位。
+    if (this.browserInFlight) {
+      return Promise.resolve({ ok: false, error: "busy" });
+    }
+    this.browserInFlight = true;
     return new Promise((resolve) => {
       let settled = false;
+      const resolver = (resp: { ok: boolean; out?: string; code?: number; error?: string }) => {
+        clearTimeout(timer);
+        done(resp);
+      };
       const done = (v: { ok: boolean; out?: string; code?: number; error?: string }) => {
         if (settled) return;
         settled = true;
+        this.browserInFlight = false;
+        const idx = this.browserResolvers.indexOf(resolver);
+        if (idx >= 0) this.browserResolvers.splice(idx, 1);
         resolve(v);
       };
       const timer = setTimeout(() => {
+        // 超时后单线程 runner 可能卡死在 AppleScript 调用中：重启进程防止后续回复错位
+        if (this.browserTabProc) {
+          try { this.browserTabProc.kill("SIGKILL"); } catch {}
+        }
         done({ ok: false, error: "timeout" });
       }, timeoutMs);
 
-      this.browserResolvers.push((resp) => {
-        clearTimeout(timer);
-        done(resp);
-      });
+      this.browserResolvers.push(resolver);
 
       try {
         const b64 = Buffer.from(script, "utf-8").toString("base64");

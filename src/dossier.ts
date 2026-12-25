@@ -93,7 +93,7 @@ export class DossierBuilder {
       const ids = new Set(hits.map((h) => h.sessionId));
       sessions = [...ids]
         .map((id) => this.store.getSession(id))
-        .filter((s): s is ActivitySession => !!s && s.analysisStatus === "analyzed")
+        .filter((s): s is ActivitySession => !!s && s.analysisStatus === "analyzed" && isUserApp(s.appNames[0] || ""))
         .sort((a, b) => a.startedAt - b.startedAt);
     } else {
       sessions = this.store
@@ -166,6 +166,7 @@ export class DossierBuilder {
     }
 
     gitCommits.sort((a, b) => a.timestamp - b.timestamp);
+    // 按访问频次降序（当前 browser_visit 未记录单页停留秒数，以去重访问次数近似关注度）
     const references = [...refMap.values()].sort((a, b) => b.visits - a.visits).slice(0, 30);
 
     // 3. 精选全屏截图（pinned 优先 → is_keyframe → diffPct 高；相邻间隔 ≥ 60s）
@@ -197,16 +198,21 @@ export class DossierBuilder {
 
       let exportedPath: string | null = null;
       let croppedPath: string | null = null;
+      let redactedBoxCount = 0;
 
       if (opts.exportImages) {
         const fullOut = path.join(imagesDir, `${idxStr}_${hhmm}_full.png`);
-        this.exportProcessedImage(redactBin, snap.filePath, fullOut, boxes, null);
-        exportedPath = fullOut;
-
-        if (opts.cropWindow && snap.windowBounds && snap.windowBounds.w > 0 && snap.windowBounds.h > 0) {
-          const cropOut = path.join(imagesDir, `${idxStr}_${hhmm}_window.png`);
-          this.exportProcessedImage(redactBin, snap.filePath, cropOut, boxes, snap.windowBounds);
-          croppedPath = cropOut;
+        const fullRes = this.exportProcessedImage(redactBin, snap.filePath, fullOut, boxes, null);
+        if (fullRes.ok) {
+          exportedPath = fullOut;
+          redactedBoxCount = fullRes.redacted ? boxes.length : 0;
+          if (opts.cropWindow && snap.windowBounds && snap.windowBounds.w > 0 && snap.windowBounds.h > 0) {
+            const cropOut = path.join(imagesDir, `${idxStr}_${hhmm}_window.png`);
+            const cropRes = this.exportProcessedImage(redactBin, snap.filePath, cropOut, boxes, snap.windowBounds);
+            if (cropRes.ok) croppedPath = cropOut;
+          }
+        } else {
+          console.warn(`[DossierBuilder] 跳过快照 ${snap.id} 导出（fail-closed）：${fullRes.error}`);
         }
       }
 
@@ -222,7 +228,7 @@ export class DossierBuilder {
         sourcePath: snap.filePath,
         exportedPath,
         croppedPath,
-        redactedBoxCount: boxes.length
+        redactedBoxCount
       });
     }
 
@@ -342,24 +348,41 @@ export class DossierBuilder {
     outputPath: string,
     boxes: Array<{ x: number; y: number; w: number; h: number }>,
     crop: { x: number; y: number; w: number; h: number } | null
-  ): void {
+  ): { ok: boolean; redacted: boolean; error?: string } {
+    const needsRedaction = boxes.length > 0;
     try {
       if (fs.existsSync(redactBin)) {
         const args = [inputPath, outputPath];
-        if (boxes.length > 0) args.push("--boxes", JSON.stringify(boxes));
+        if (needsRedaction) args.push("--boxes", JSON.stringify(boxes));
         if (crop) args.push("--crop", JSON.stringify(crop));
         execFileSync(redactBin, args, { stdio: "ignore", timeout: 10_000 });
-        return;
+        return { ok: true, redacted: needsRedaction };
       }
-    } catch {}
-    // 兜底：使用 sips 转换格式（不改原图）
+      if (needsRedaction) {
+        return { ok: false, redacted: false, error: `otus-redact-image 缺失，已拒绝导出含敏感框的未打码图 (${redactBin})` };
+      }
+    } catch (err: any) {
+      if (fs.existsSync(outputPath)) {
+        try { fs.unlinkSync(outputPath); } catch {}
+      }
+      if (needsRedaction) {
+        return { ok: false, redacted: false, error: `打码失败，已拒绝回退未打码图：${String(err?.message || err)}` };
+      }
+    }
+    // 仅当无敏感框时才允许回退到 sips 纯格式转换
     try {
       execFileSync("/usr/bin/sips", ["-s", "format", "png", inputPath, "--out", outputPath], {
         stdio: "ignore",
         timeout: 10_000
       });
+      return { ok: true, redacted: false };
     } catch {
-      fs.copyFileSync(inputPath, outputPath);
+      try {
+        fs.copyFileSync(inputPath, outputPath);
+        return { ok: true, redacted: false };
+      } catch (err: any) {
+        return { ok: false, redacted: false, error: String(err?.message || err) };
+      }
     }
   }
 }
