@@ -113,6 +113,7 @@ struct WindowContext {
     var documentPath: String?
     var axRect: CGRect?
     var displayID: CGDirectDisplayID = CGMainDisplayID()
+    var backingScaleFactor: CGFloat = 2.0
     var bundleId: String = ""
 }
 
@@ -213,6 +214,9 @@ func readWindowContext(bundleId: String? = nil) -> WindowContext {
             ctx.axRect = axRect
             ctx.displayID = displayIDForCocoaPoint(NSPoint(x: cocoaRect.midX, y: cocoaRect.midY))
         }
+    }
+    if let matchedScreen = NSScreen.screens.first(where: { displayIDForScreen($0) == ctx.displayID }) ?? NSScreen.main {
+        ctx.backingScaleFactor = max(1.0, matchedScreen.backingScaleFactor)
     }
     return ctx
 }
@@ -318,9 +322,10 @@ func handleCaptureCommand(_ req: [String: Any]) {
             let display = content.displays.first { $0.displayID == winCtx.displayID } ?? content.displays[0]
             let displayID = display.displayID
 
-            // 使用物理像素尺寸（Retina 2x），避免被压成 1x 逻辑点导致代码小字发虚
-            let physW = CGDisplayPixelsWide(displayID)
-            let physH = CGDisplayPixelsHigh(displayID)
+            // 使用物理像素尺寸（Retina backingScaleFactor，避免被压成 1x 逻辑点发虚）
+            let scale = max(1.0, winCtx.backingScaleFactor)
+            let physW = Int((CGFloat(display.width) * scale).rounded())
+            let physH = Int((CGFloat(display.height) * scale).rounded())
             let filter = SCContentFilter(display: display, excludingWindows: [])
             let cfg = SCStreamConfiguration()
             cfg.width = physW > 0 ? physW : display.width
