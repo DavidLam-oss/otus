@@ -11,6 +11,8 @@ import { ActivitySummarizer } from "./summarizer.ts";
 import { ActivityRotator } from "./rotator.ts";
 import { ReportRenderer } from "./report.ts";
 import { sendDesktopNotification } from "./notifier.ts";
+import { DossierBuilder } from "./dossier.ts";
+import { startMcpServer } from "./mcp.ts";
 
 const PID_FILE = path.join(DATA_DIR, "otus.pid");
 
@@ -62,9 +64,9 @@ async function main() {
 
   const store = new ActivityStore(defaultConfig.dbPath);
 
-  // 长驻 daemon 分支退出时由操作系统回收，显式 close 反而可能打断未完成的写入。
+  // 长驻 daemon / mcp 分支退出时由操作系统回收，显式 close 反而可能打断未完成的写入。
   // 其余一次性命令走 finally 主动关库，尽早释放 WAL 与文件句柄（见 store.close 注释）。
-  const isLongRunning = command === "daemon" || command === "start";
+  const isLongRunning = command === "daemon" || command === "start" || command === "mcp";
   try {
   switch (command) {
     case "daemon":
@@ -703,6 +705,47 @@ Quick Setup Examples:
       break;
     }
 
+    case "dossier": {
+      const json = args.includes("--json");
+      const exportImages = args.includes("--export-imgs");
+      const cropWindow = args.includes("--crop-window");
+      const getFlag = (name: string): string | undefined => {
+        const idx = args.indexOf(name);
+        return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith("--") ? args[idx + 1] : undefined;
+      };
+      const flagValueSet = new Set<string>();
+      for (const f of ["--topic", "--project", "--days", "--max-imgs", "--out"]) {
+        const v = getFlag(f);
+        if (v) flagValueSet.add(v);
+      }
+      const dateArg = args.slice(1).find((a) => !a.startsWith("--") && !flagValueSet.has(a));
+      const builder = new DossierBuilder(store, defaultConfig);
+      const res = builder.build({
+        dateKey: dateArg ? resolveDateKey(dateArg) : undefined,
+        topic: getFlag("--topic"),
+        project: getFlag("--project"),
+        days: getFlag("--days") ? Number(getFlag("--days")) : undefined,
+        maxImages: getFlag("--max-imgs") ? Number(getFlag("--max-imgs")) : undefined,
+        outDir: getFlag("--out"),
+        exportImages,
+        cropWindow
+      });
+      if (json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(`[Otus] 图文素材包已生成: ${res.outputDir}`);
+        console.log(`  Markdown: ${res.markdownPath}`);
+        console.log(`  JSON:     ${res.jsonPath}`);
+        console.log(`  概览:     ${res.sessionCount} 个会话 · ${res.totalMinutes} 分钟 · ${res.images.length} 张精选全屏图`);
+      }
+      break;
+    }
+
+    case "mcp": {
+      startMcpServer(store, defaultConfig);
+      break;
+    }
+
     case "test-capture": {
       console.log("[Otus] Testing capture and Vision OCR on active screen...");
       const recorder = new ActivityRecorderService(store, defaultConfig);
@@ -743,6 +786,8 @@ Commands:
   show <sessionId>    Inspect full evidence chain & screenshots for one session
   pin <id> [--unpin]  Lock snapshot or session keyframes from rotation/purge
   reindex             Rebuild FTS5 trigram search index from existing records
+  dossier [dateKey]   Build writing dossier (--topic/--project/--days/--export-imgs/--crop-window)
+  mcp                 Start read-only local MCP server over stdio (JSON-RPC 2.0)
   test-capture        Take an immediate snapshot & test native Vision OCR
       `);
       break;
