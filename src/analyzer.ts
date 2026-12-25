@@ -613,6 +613,9 @@ export class ActivityAnalyzer {
         this.store.replaceMemoryNotesForSession(session.id, dateKey, project, notesToSave);
       }
 
+      // Phase 1：自动晋升该会话关键帧（首/尾稳定帧、高差分帧、报错/提交/测试帧）
+      this.store.promoteSessionKeyframes(session.id);
+
       return "analyzed";
     } catch (err: any) {
       console.warn(
