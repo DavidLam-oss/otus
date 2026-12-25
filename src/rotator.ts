@@ -105,7 +105,12 @@ export class ActivityRotator {
       for (const stage of stages) {
         const snaps = this.store.listSnapshotsForTier(stage.tier, 500);
         for (const snap of snaps) {
-          if (now - snap.timestamp <= stage.thresholdMs) continue;
+          // 星标帧永久免降质、免清理
+          if (snap.pinned) continue;
+          // 关键帧在 hot 层享受更长原画保鲜期（默认 90 天）
+          const effectiveThreshold =
+            stage.tier === "hot" && snap.isKeyframe ? cfg.keyframeRetentionMs : stage.thresholdMs;
+          if (now - snap.timestamp <= effectiveThreshold) continue;
 
           let saved = 0;
           if (stage.enabled && snap.filePath) {
@@ -122,31 +127,40 @@ export class ActivityRotator {
         }
       }
 
-      // 阶段 3：cold 超过保留期 → 删除文件，保留 OCR 文本与指标
+      // 阶段 3：cold 超过保留期 → soft-purge 删除磁盘文件，保留 DB 元数据与 OCR 文本
       const coldSnaps = this.store.listSnapshotsForTier("cold", 2000);
       for (const snap of coldSnaps) {
+        if (snap.pinned) continue;
         if (now - snap.timestamp <= cfg.coldRetentionMs) continue;
         bytesFreed += this.removeFile(snap.filePath);
-        this.store.deleteSnapshot(snap.id);
+        this.store.purgeSnapshotFile(snap.id);
         deleted++;
       }
 
-      // 阶段 4：容量兜底 —— 超过硬上限时按时间从旧到新删到目标水位
+      // 阶段 4：容量兜底 —— 超过硬上限时按时间从旧到新 soft-purge 到目标水位
+      // 顺序：优先清理非关键帧（cold → warm → hot），仍超限时才清理关键帧，绝不清理 pinned 帧
       let total = this.store.totalStorageBytes();
       if (total > cfg.maxStorageBytes) {
         console.warn(
           `[ActivityRotator] 账面占用 ${Math.round(total / 1024 / 1024)}MB 超过上限 ${Math.round(cfg.maxStorageBytes / 1024 / 1024)}MB，开始按时间清理`
         );
+        const tierOrder: Record<string, number> = { cold: 0, warm: 1, hot: 2 };
         const candidates = [
-          ...this.store.listSnapshotsForTier("cold", 4000),
-          ...this.store.listSnapshotsForTier("warm", 4000),
-          ...this.store.listSnapshotsForTier("hot", 4000)
-        ].sort((a, b) => a.timestamp - b.timestamp);
+          ...this.store.listSnapshotsForTier("cold", 4000).map((s) => ({ ...s, tier: "cold" })),
+          ...this.store.listSnapshotsForTier("warm", 4000).map((s) => ({ ...s, tier: "warm" })),
+          ...this.store.listSnapshotsForTier("hot", 4000).map((s) => ({ ...s, tier: "hot" }))
+        ]
+          .filter((s) => !s.pinned)
+          .sort((a, b) => {
+            if (a.isKeyframe !== b.isKeyframe) return a.isKeyframe ? 1 : -1;
+            const tDiff = (tierOrder[a.tier] ?? 9) - (tierOrder[b.tier] ?? 9);
+            return tDiff !== 0 ? tDiff : a.timestamp - b.timestamp;
+          });
 
         for (const snap of candidates) {
           if (total <= cfg.targetStorageBytes) break;
           const freed = this.removeFile(snap.filePath);
-          this.store.deleteSnapshot(snap.id);
+          this.store.purgeSnapshotFile(snap.id);
           deleted++;
           bytesFreed += freed;
           total -= snap.sizeBytes || freed;

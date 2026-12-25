@@ -50,10 +50,11 @@ export interface OtusConfig {
   maxStorageBytes: number;
   targetStorageBytes: number;   // 容量兜底清理的目标水位
 
-  // 三级生命周期保留期（对齐 Alma Vq）
+  // 三级生命周期保留期（面向跨周写作保鲜：hot 7d / warm 30d / cold 60d，关键帧 90d）
   hotRetentionMs: number;
   warmRetentionMs: number;
   coldRetentionMs: number;
+  keyframeRetentionMs: number;
 
   // warm 层重压缩参数（7 天后）
   warmRecompressEnabled: boolean;
@@ -150,10 +151,11 @@ export const baseConfig: OtusConfig = {
   // 注意别写成「8GB」：GiB 与 GB 差 7%，且这个值是照抄 Alma 的字节数，不是凑整。
   targetStorageBytes: 8053063680,
 
-  // 三级生命周期（对齐 Alma Vq：hotRetentionMs / warmRetentionMs / coldRetentionMs）
-  hotRetentionMs: 86400000,      // 1 天：原图
-  warmRetentionMs: 604800000,    // 7 天：降到 1280×720@40
-  coldRetentionMs: 2592000000,   // 30 天：降到 640×360@30，之后删文件保留 OCR 文本
+  // 三级生命周期（面向写作保鲜：普通帧 hot 7 天 / warm 30 天 / cold 60 天，关键帧原画 90 天）
+  hotRetentionMs: 604800000,      // 7 天：全屏原图保留，覆盖周内折腾 → 周末写稿周期
+  warmRetentionMs: 2592000000,    // 30 天：降到 1280×720@40
+  coldRetentionMs: 5184000000,    // 60 天：之后 soft-purge 删文件，保留元数据与 OCR 文本
+  keyframeRetentionMs: 7776000000, // 90 天：自动关键帧高清原图保鲜期
 
   warmRecompressEnabled: true,
   warmRecompressMaxWidth: 1280,
@@ -305,6 +307,7 @@ function clampConfig(cfg: OtusConfig): OtusConfig {
     hotRetentionMs: atLeast(cfg.hotRetentionMs, 3600000),
     warmRetentionMs: Math.max(atLeast(cfg.warmRetentionMs, 86400000), atLeast(cfg.hotRetentionMs, 3600000) + 1),
     coldRetentionMs: Math.max(atLeast(cfg.coldRetentionMs, 604800000), atLeast(cfg.warmRetentionMs, 86400000) + 1),
+    keyframeRetentionMs: Math.max(atLeast(cfg.keyframeRetentionMs, 604800000), atLeast(cfg.hotRetentionMs, 3600000)),
     warmRecompressEnabled: cfg.warmRecompressEnabled !== false,
     warmRecompressMaxWidth: roundTo(cfg.warmRecompressMaxWidth, 1280, 160, 4096),
     warmRecompressMaxHeight: roundTo(cfg.warmRecompressMaxHeight, 720, 90, 4096),

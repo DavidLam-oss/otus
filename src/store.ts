@@ -58,6 +58,33 @@ export interface ActivitySession {
   updatedAt: number;
 }
 
+export interface WindowBounds {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  display?: number;
+}
+
+export interface SensitiveBox {
+  kind: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface MemoryNote {
+  id: string;
+  sessionId: string;
+  dateKey: string;
+  project: string | null;
+  kind: "candidate" | "decision" | "pitfall" | "manual";
+  content: string;
+  evidence: string | null;
+  createdAt: number;
+}
+
 export interface ActivitySnapshot {
   id: string;
   sessionId: string;
@@ -73,6 +100,10 @@ export interface ActivitySnapshot {
   histogram: string | null;
   diffPct: number | null;
   storageTier: string;
+  isKeyframe: boolean;
+  pinned: boolean;
+  windowBounds: WindowBounds | null;
+  sensitiveBoxes: SensitiveBox[] | null;
   createdAt: number;
 }
 
@@ -235,11 +266,31 @@ export class ActivityStore {
           UNIQUE(kind, date_key)
       );
       CREATE INDEX IF NOT EXISTS idx_activity_summaries_date ON activity_summaries(kind, date_key);
+      CREATE TABLE IF NOT EXISTS memory_notes (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          date_key TEXT NOT NULL,
+          project TEXT,
+          kind TEXT NOT NULL DEFAULT 'candidate',
+          content TEXT NOT NULL,
+          evidence TEXT,
+          created_at INTEGER NOT NULL,
+          FOREIGN KEY (session_id) REFERENCES activity_sessions(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_memory_notes_date ON memory_notes(date_key DESC);
+      CREATE INDEX IF NOT EXISTS idx_memory_notes_project ON memory_notes(project);
+      CREATE INDEX IF NOT EXISTS idx_memory_notes_session ON memory_notes(session_id);
     `);
 
     // 幂等增量迁移：老库的 activity_sessions 没有 signals 列，CREATE TABLE IF NOT EXISTS
     // 不会给它补列。这里显式补，保证老库升级后也能用新字段。
     this.ensureColumn("activity_sessions", "signals", "signals TEXT NOT NULL DEFAULT '{}'");
+
+    // Phase 0 视觉资产轨增量列（storage_tier 值域扩展：'hot' | 'warm' | 'cold' | 'purged'）
+    this.ensureColumn("activity_snapshots", "is_keyframe", "is_keyframe INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("activity_snapshots", "pinned", "pinned INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("activity_snapshots", "window_bounds", "window_bounds TEXT");
+    this.ensureColumn("activity_snapshots", "sensitive_boxes", "sensitive_boxes TEXT");
   }
 
   /**
@@ -814,9 +865,11 @@ export class ActivityStore {
     width: number;
     height: number;
     timestamp: number;
+    isKeyframe: boolean;
+    pinned: boolean;
   }> {
     const rows = this.db.prepare(`
-      SELECT id, file_path, size_bytes, width, height, timestamp
+      SELECT id, file_path, size_bytes, width, height, timestamp, is_keyframe, pinned
       FROM activity_snapshots
       WHERE storage_tier = ?
       ORDER BY timestamp ASC
@@ -828,12 +881,124 @@ export class ActivityStore {
       sizeBytes: r.size_bytes || 0,
       width: r.width || 0,
       height: r.height || 0,
-      timestamp: r.timestamp
+      timestamp: r.timestamp,
+      isKeyframe: r.is_keyframe === 1,
+      pinned: r.pinned === 1
     }));
   }
 
-  public setSnapshotTier(id: string, tier: "hot" | "warm" | "cold"): void {
+  public setSnapshotTier(id: string, tier: "hot" | "warm" | "cold" | "purged"): void {
     this.db.prepare(`UPDATE activity_snapshots SET storage_tier = ? WHERE id = ?`).run(tier, id);
+  }
+
+  public setSnapshotKeyframe(id: string, isKeyframe: boolean): void {
+    this.db.prepare(`UPDATE activity_snapshots SET is_keyframe = ? WHERE id = ?`).run(isKeyframe ? 1 : 0, id);
+  }
+
+  public setSnapshotPinned(id: string, pinned: boolean): boolean {
+    const res = this.db.prepare(`UPDATE activity_snapshots SET pinned = ? WHERE id = ?`).run(pinned ? 1 : 0, id);
+    return (res?.changes ?? 0) > 0;
+  }
+
+  public setSessionKeyframesPinned(sessionId: string, pinned: boolean): number {
+    // 优先锁关键帧；若该会话没有关键帧，则锁首尾两帧
+    const keyRes = this.db
+      .prepare(`UPDATE activity_snapshots SET pinned = ? WHERE session_id = ? AND is_keyframe = 1 AND storage_tier != 'purged'`)
+      .run(pinned ? 1 : 0, sessionId);
+    if ((keyRes?.changes ?? 0) > 0) return keyRes.changes;
+    const rows = this.db
+      .prepare(`SELECT id FROM activity_snapshots WHERE session_id = ? AND storage_tier != 'purged' ORDER BY timestamp ASC`)
+      .all(sessionId) as Array<{ id: string }>;
+    if (rows.length === 0) return 0;
+    const targets = rows.length === 1 ? [rows[0].id] : [rows[0].id, rows[rows.length - 1].id];
+    const stmt = this.db.prepare(`UPDATE activity_snapshots SET pinned = ? WHERE id = ?`);
+    for (const id of targets) stmt.run(pinned ? 1 : 0, id);
+    return targets.length;
+  }
+
+  /**
+   * Soft-Purge：仅标记快照文件已清理、清空 file_path/size_bytes 并更新会话 total_bytes，
+   * 绝不 DELETE activity_snapshots 行！
+   * 这样关联的 OCR 文本与快照时间戳、窗口标题、app_name 元数据永久完整保留，
+   * 并彻底拆除 ON DELETE CASCADE 级联删光 OCR 历史的定时炸弹。
+   */
+  public purgeSnapshotFile(id: string): void {
+    const row = this.db.prepare(`SELECT size_bytes, session_id FROM activity_snapshots WHERE id = ?`).get(id) as any;
+    this.db.prepare(`
+      UPDATE activity_snapshots
+      SET storage_tier = 'purged', file_path = '', size_bytes = 0
+      WHERE id = ?
+    `).run(id);
+    if (row && (row.size_bytes || 0) > 0) {
+      this.db.prepare(`
+        UPDATE activity_sessions
+        SET total_bytes = MAX(0, total_bytes - ?)
+        WHERE id = ?
+      `).run(row.size_bytes || 0, row.session_id);
+    }
+  }
+
+  public listSnapshotsForSession(sessionId: string, limit: number = 200): ActivitySnapshot[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM activity_snapshots WHERE session_id = ? ORDER BY timestamp ASC LIMIT ?
+    `).all(sessionId, limit) as any[];
+    return rows.map((r) => this.mapSnapshotRow(r));
+  }
+
+  public replaceMemoryNotesForSession(
+    sessionId: string,
+    dateKey: string,
+    project: string | null,
+    notes: Array<{ kind: "candidate" | "decision" | "pitfall" | "manual"; content: string; evidence?: string | null }>
+  ): number {
+    this.db.prepare(`DELETE FROM memory_notes WHERE session_id = ? AND kind != 'manual'`).run(sessionId);
+    const cleaned = notes
+      .map((n) => ({
+        kind: n.kind,
+        content: String(n.content || "").trim(),
+        evidence: n.evidence ? String(n.evidence).trim() : null
+      }))
+      .filter((n) => n.content.length > 0);
+    if (cleaned.length === 0) return 0;
+
+    const now = Date.now();
+    const stmt = this.db.prepare(`
+      INSERT INTO memory_notes (id, session_id, date_key, project, kind, content, evidence, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const seen = new Set<string>();
+    let inserted = 0;
+    for (const n of cleaned) {
+      const dedupKey = `${n.kind}:${n.content}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      stmt.run(`mem_${crypto.randomUUID()}`, sessionId, dateKey, project, n.kind, n.content, n.evidence, now);
+      inserted++;
+    }
+    return inserted;
+  }
+
+  public listMemoryNotes(opts: { sessionId?: string; dateKey?: string; project?: string; limit?: number } = {}): MemoryNote[] {
+    const clauses: string[] = [];
+    const params: any[] = [];
+    if (opts.sessionId) { clauses.push("session_id = ?"); params.push(opts.sessionId); }
+    if (opts.dateKey) { clauses.push("date_key = ?"); params.push(opts.dateKey); }
+    if (opts.project) { clauses.push("project = ?"); params.push(opts.project); }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    params.push(Math.min(Math.max(opts.limit ?? 200, 1), 2000));
+    const rows = this.db.prepare(`
+      SELECT * FROM memory_notes ${where} ORDER BY created_at DESC LIMIT ?
+    `).all(...params) as any[];
+    return rows.map((r) => ({
+      id: r.id,
+      sessionId: r.session_id,
+      dateKey: r.date_key,
+      project: r.project,
+      kind: r.kind,
+      content: r.content,
+      evidence: r.evidence,
+      createdAt: r.created_at
+    }));
   }
 
   /** 重压缩后回写：体积、像素尺寸、文件路径（png→jpg 时会变）与新的 tier */
@@ -872,9 +1037,11 @@ export class ActivityStore {
     }
   }
 
-  /** 全部快照文件的账面总占用（用于容量水位线判断） */
+  /** 全部未清理快照文件的账面总占用（用于容量水位线判断） */
   public totalStorageBytes(): number {
-    const row = this.db.prepare(`SELECT COALESCE(SUM(size_bytes), 0) AS total FROM activity_snapshots`).get() as any;
+    const row = this.db
+      .prepare(`SELECT COALESCE(SUM(size_bytes), 0) AS total FROM activity_snapshots WHERE storage_tier != 'purged'`)
+      .get() as any;
     return row?.total || 0;
   }
 
@@ -1027,6 +1194,30 @@ export class ActivityStore {
       isPartial: row.is_partial === 1,
       createdAt: row.created_at,
       updatedAt: row.updated_at
+    };
+  }
+
+  private mapSnapshotRow(r: any): ActivitySnapshot {
+    return {
+      id: r.id,
+      sessionId: r.session_id,
+      timestamp: r.timestamp,
+      filePath: r.file_path,
+      width: r.width || 0,
+      height: r.height || 0,
+      sizeBytes: r.size_bytes || 0,
+      trigger: r.trigger,
+      appName: r.app_name,
+      windowTitle: r.window_title,
+      hashHex: r.hash_hex,
+      histogram: r.histogram,
+      diffPct: r.diff_pct,
+      storageTier: r.storage_tier,
+      isKeyframe: r.is_keyframe === 1,
+      pinned: r.pinned === 1,
+      windowBounds: safeJsonParse<WindowBounds | null>(r.window_bounds, null),
+      sensitiveBoxes: safeJsonParse<SensitiveBox[] | null>(r.sensitive_boxes, null),
+      createdAt: r.created_at
     };
   }
 

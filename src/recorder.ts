@@ -114,6 +114,8 @@ export class ActivityRecorderService {
   private browserTabProc: ChildProcess | null = null;
   private inputBuffer: string = "";
   private browserBuffer: string = "";
+  private browserResolvers: Array<(v: { ok: boolean; out?: string; code?: number; error?: string }) => void> = [];
+  private browserRestartTimer: NodeJS.Timeout | null = null;
 
   private ocrBinPath: string = "";
   private inputMonitorBinPath: string = "";
@@ -240,10 +242,17 @@ export class ActivityRecorderService {
       this.inputMonitorProc.kill("SIGTERM");
       this.inputMonitorProc = null;
     }
+    if (this.browserRestartTimer) {
+      clearTimeout(this.browserRestartTimer);
+      this.browserRestartTimer = null;
+    }
     if (this.browserTabProc) {
       this.browserTabProc.kill("SIGTERM");
       this.browserTabProc = null;
     }
+    const pendingBrowser = this.browserResolvers;
+    this.browserResolvers = [];
+    for (const r of pendingBrowser) r({ ok: false, error: "stopped" });
     this.stopWindowTitleHelper();
 
     this.closeCurrentSession("shutdown");
@@ -1023,19 +1032,82 @@ export class ActivityRecorderService {
     }
   }
 
-  // 浏览器穿透
+  // 浏览器穿透（常驻 NSAppleScript 通道：stdin base64 脚本 -> stdout JSON 回复）
   private startBrowserTabRunner(): void {
     if (!fs.existsSync(this.browserTabBinPath)) return;
     try {
       const proc = spawn(this.browserTabBinPath, [], { stdio: ["pipe", "pipe", "pipe"] });
       this.browserTabProc = proc;
+      this.browserBuffer = "";
+      this.browserResolvers = [];
+
+      proc.stdout?.on("data", (chunk: Buffer) => {
+        this.browserBuffer += chunk.toString("utf-8");
+        const lines = this.browserBuffer.split("\n");
+        this.browserBuffer = lines.pop() ?? "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const resolve = this.browserResolvers.shift();
+          if (!resolve) continue;
+          try {
+            resolve(JSON.parse(trimmed));
+          } catch {
+            resolve({ ok: false, error: "bad_json" });
+          }
+        }
+      });
+
+      proc.stderr?.on("data", (chunk: Buffer) => {
+        const msg = chunk.toString("utf-8").trim();
+        if (msg) console.error("[ActivityRecorder:BrowserTab stderr]", msg);
+      });
 
       proc.on("exit", () => {
         this.browserTabProc = null;
+        const pending = this.browserResolvers;
+        this.browserResolvers = [];
+        for (const r of pending) r({ ok: false, error: "helper_exited" });
+        if (this.isRunning && !this.browserRestartTimer) {
+          this.browserRestartTimer = setTimeout(() => {
+            this.browserRestartTimer = null;
+            if (this.isRunning) this.startBrowserTabRunner();
+          }, 5000);
+        }
       });
     } catch (err) {
       console.warn("[ActivityRecorder] Browser tab helper unavailable:", err);
     }
+  }
+
+  private runBrowserAppleScript(script: string, timeoutMs: number = 1500): Promise<{ ok: boolean; out?: string; code?: number; error?: string }> {
+    if (!this.browserTabProc || !this.browserTabProc.stdin) {
+      return Promise.resolve({ ok: false, error: "helper_not_running" });
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (v: { ok: boolean; out?: string; code?: number; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        resolve(v);
+      };
+      const timer = setTimeout(() => {
+        done({ ok: false, error: "timeout" });
+      }, timeoutMs);
+
+      this.browserResolvers.push((resp) => {
+        clearTimeout(timer);
+        done(resp);
+      });
+
+      try {
+        const b64 = Buffer.from(script, "utf-8").toString("base64");
+        this.browserTabProc!.stdin!.write(b64 + "\n");
+      } catch (err: any) {
+        clearTimeout(timer);
+        done({ ok: false, error: String(err?.message || err) });
+      }
+    });
   }
 
   private isBrowserFrontmost(): boolean {
@@ -1053,42 +1125,53 @@ export class ActivityRecorderService {
     if (!this.isBrowserFrontmost()) {
       return;
     }
+    const app = this.frontmost.appName;
     // 该浏览器仍在冷却期内则跳过；冷却结束后自动恢复探测并重置计数
-    const cooldownUntil = this.browserPollDisabledUntil.get(this.frontmost.appName);
+    const cooldownUntil = this.browserPollDisabledUntil.get(app);
     if (cooldownUntil !== undefined) {
       if (Date.now() < cooldownUntil) return;
-      this.browserPollDisabledUntil.delete(this.frontmost.appName);
-      this.browserPollFailures.delete(this.frontmost.appName);
-      console.log(`[ActivityRecorder] 浏览器轮询对 ${this.frontmost.appName} 恢复尝试`);
+      this.browserPollDisabledUntil.delete(app);
+      this.browserPollFailures.delete(app);
+      console.log(`[ActivityRecorder] 浏览器轮询对 ${app} 恢复尝试`);
     }
 
-    // AppleScript 字符串字面量转义：只有 `"` 和 `\` 需要处理，且必须先转义反斜杠。
-    // 虽然 appName 目前受 isBrowserAppName 白名单约束（六个固定浏览器名），
-    // 但白名单用 includes 做子串匹配，理论上仍可能放进带引号的名字；
-    // 转义成本几乎为零，不做等于把正确性押在另一个函数上。
-    const safeAppName = this.frontmost.appName.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-    const script = `
-      tell application "${safeAppName}"
-        if (count of windows) > 0 then
-          set currentTab to active tab of front window
-          return (URL of currentTab) & "|||" & (title of currentTab)
-        end if
-      end tell
-    `;
+    // Firefox 不暴露标准 AppleScript tab API，直接跳过避免无谓报错
+    if (app.toLowerCase().includes("firefox")) return;
+
+    // AppleScript 字符串字面量转义
+    const safeAppName = app.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const isSafari = app.toLowerCase().includes("safari");
+    const script = isSafari
+      ? `
+        tell application "${safeAppName}"
+          if (count of windows) > 0 then
+            set currentTab to current tab of front window
+            return (URL of currentTab) & "|||" & (name of currentTab)
+          end if
+        end tell
+      `
+      : `
+        tell application "${safeAppName}"
+          if (count of windows) > 0 then
+            set currentTab to active tab of front window
+            return (URL of currentTab) & "|||" & (title of currentTab)
+          end if
+        end tell
+      `;
 
     try {
-      const out = execSync(`osascript -e '${script.replace(/'/g, "'\\''")}'`, {
-        encoding: "utf-8",
-        timeout: 1000
-      }).trim();
+      const resp = await this.runBrowserAppleScript(script, 1500);
+      if (!resp.ok) {
+        throw new Error(resp.error || `AppleScript error (${resp.code ?? 0})`);
+      }
+      const out = (resp.out || "").trim();
 
       // 轮询成功，清零失败计数
-      this.browserPollFailures.delete(this.frontmost.appName);
+      this.browserPollFailures.delete(app);
 
       if (out && out.includes("|||")) {
         const [url, title] = out.split("|||");
         if (url && url.startsWith("http")) {
-          const app = this.frontmost.appName;
           const cleanUrl = url.trim();
           const cleanTitle = (title || "").trim();
 
@@ -1120,13 +1203,11 @@ export class ActivityRecorderService {
       }
     } catch (err: any) {
       // 连续失败 3 次的 App 自禁用轮询，避免反复报错刷屏（如浏览器未启动或权限缺失）
-      const app = this.frontmost.appName;
       const failures = (this.browserPollFailures.get(app) ?? 0) + 1;
       this.browserPollFailures.set(app, failures);
       if (failures >= 3) {
         // 指数退避：2 → 4 → 8 → 16 → 32 分钟封顶。
-        // strikes 封顶在 5，避免长时间失败后 2^failures 爆炸。
-        const strikes = Math.min(failures - 2, 5); // 3次失败 -> 1, 4次 -> 2, ...
+        const strikes = Math.min(failures - 2, 5);
         const cooldownMs = Math.min(2 * 60_000 * Math.pow(2, strikes - 1), 60 * 60_000);
         this.browserPollDisabledUntil.set(app, Date.now() + cooldownMs);
         console.warn(

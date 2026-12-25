@@ -109,6 +109,48 @@ const OTUS_INSIGHTS_SYSTEM_PROMPT = `你是个人折腾日记的观察者。根�
    "content":"用一条判据加一个正反例替换掉了 \`9\` 条否定规则，输出反而更稳。"}
 ]`;
 
+export interface DayIRTheme {
+  id: string;
+  name: string;
+  minutes: number;
+  narrative: string;
+  highlights: string[];
+  outcomes: string[];
+  sessionIds: string[];
+  keySnapshotIds: string[];
+}
+
+export interface DayIRTimelineItem {
+  sessionId: string;
+  startTime: string;
+  startedAt: number;
+  durationMinutes: number;
+  title: string;
+  themeId: string;
+  themeName: string;
+  apps: string[];
+}
+
+export interface DayIR {
+  schemaVersion: 2;
+  dateKey: string;
+  generatedAt: number;
+  isPartial: boolean;
+  stats: {
+    sessionCount: number;
+    analyzedCount: number;
+    filteredCount: number;
+    totalActiveMinutes: number;
+    wallClockHours: number;
+    utilizationPct: number;
+    clusterCount: number;
+    hasOngoing: boolean;
+    topApps: Array<{ app: string; minutes: number }>;
+  };
+  themes: DayIRTheme[];
+  timeline: DayIRTimelineItem[];
+}
+
 export interface ThemeCluster {
   key: string;
   project: string | null;
@@ -163,6 +205,7 @@ export class ActivitySummarizer {
     isPartial: boolean;
     stats: Record<string, any>;
     insights: Array<{ type: string; tag: string; title: string; content: string }>;
+    dayIr?: DayIR;
     generatedAt: number;
   }> {
     const today = getLocalDateKey();
@@ -195,6 +238,7 @@ export class ActivitySummarizer {
             isPartial: settledPartial,
             stats: existing.stats.reportStats || {},
             insights: existing.stats.insights || [],
+            dayIr: existing.stats.dayIr as DayIR | undefined,
             generatedAt: existing.stats.reportGeneratedAt || existing.updatedAt
           };
         }
@@ -215,6 +259,7 @@ export class ActivitySummarizer {
             isPartial: existing.isPartial,
             stats: existing.stats.reportStats || {},
             insights: existing.stats.insights || [],
+            dayIr: existing.stats.dayIr as DayIR | undefined,
             generatedAt: lastGeneratedAt
           };
         }
@@ -278,18 +323,33 @@ export class ActivitySummarizer {
         }
       }
 
-      const events = this.store.listEvents(sess.id, 200);
+      const events = this.store.listEvents(sess.id, 300);
       const browserVisits: any[] = [];
       const seenUrls = new Set<string>();
+      const windowTitles: string[] = [];
+      const seenTitles = new Set<string>();
+      const pushTitle = (raw: any) => {
+        const t = String(raw || "").replace(/\s+/g, " ").trim();
+        if (!t || seenTitles.has(t) || windowTitles.length >= 20) return;
+        seenTitles.add(t);
+        windowTitles.push(t.slice(0, 120));
+      };
       for (const ev of events) {
         if (ev.kind === "browser_visit" && ev.data?.url && !seenUrls.has(ev.data.url)) {
           seenUrls.add(ev.data.url);
-          browserVisits.push({ url: ev.data.url, title: ev.data.title || "" });
-          if (browserVisits.length >= 40) break;
+          if (browserVisits.length < 40) {
+            browserVisits.push({ url: ev.data.url, title: ev.data.title || "" });
+          }
+          if (ev.data.title) pushTitle(ev.data.title);
+        } else if (ev.kind === "window_title" && ev.data?.title) {
+          pushTitle(ev.data.title);
         }
       }
+      for (const snap of this.store.listSnapshotsForSession(sess.id, 100)) {
+        if (snap.windowTitle) pushTitle(snap.windowTitle);
+      }
 
-      return { row: sess, ocrSnippets, browserVisits, windowTitles: [] };
+      return { row: sess, ocrSnippets, browserVisits, windowTitles };
     });
 
     // 3. 统计全天活跃时长与主用应用
@@ -369,11 +429,21 @@ export class ActivitySummarizer {
 
     if (clusters.length === 0) {
       const emptyMd = `# ${targetDate} 个人折腾日记\n\n今天没有可分析的活动记录。`;
+      const generatedAt = Date.now();
+      const emptyIr: DayIR = {
+        schemaVersion: 2,
+        dateKey: targetDate,
+        generatedAt,
+        isPartial: isToday,
+        stats: reportStats,
+        themes: [],
+        timeline: []
+      };
       this.store.upsertSummary({
         kind: "daily",
         dateKey: targetDate,
         summary: emptyMd,
-        stats: { report: emptyMd, skeleton: emptyMd, insights: [], reportGeneratedAt: Date.now(), reportStats },
+        stats: { report: emptyMd, skeleton: emptyMd, insights: [], dayIr: emptyIr, reportGeneratedAt: generatedAt, reportStats },
         isPartial: isToday
       });
       return {
@@ -383,12 +453,15 @@ export class ActivitySummarizer {
         isPartial: isToday,
         stats: reportStats,
         insights: [],
-        generatedAt: Date.now()
+        dayIr: emptyIr,
+        generatedAt
       };
     }
 
-    // 5. 拼装结构化 Markdown 骨架
+    // 5. 拼装结构化 Markdown 骨架 与 单一事实源 DayIR
+    const generatedAt = Date.now();
     const skeleton = this.buildSkeleton(clusters, targetDate, reportStats);
+    const dayIr = this.buildDayIR(clusters, targetDate, reportStats, isToday, generatedAt);
 
     // 6. 生成复盘与洞察卡片 (LLM 深度反思 + 启发式兜底)
     const insights = await this.generateReviewInsights(skeleton, reportStats);
@@ -402,7 +475,7 @@ export class ActivitySummarizer {
         kind: "daily",
         dateKey: targetDate,
         summary: skeleton.split("\n").find((l) => l.trim() && !l.startsWith("#")) || null,
-        stats: { report: skeleton, skeleton, insights, reportGeneratedAt: Date.now(), reportStats },
+        stats: { report: skeleton, skeleton, insights, dayIr, reportGeneratedAt: generatedAt, reportStats },
         isPartial: isToday
       });
       return {
@@ -412,7 +485,8 @@ export class ActivitySummarizer {
         isPartial: isToday,
         stats: reportStats,
         insights,
-        generatedAt: Date.now()
+        dayIr,
+        generatedAt
       };
     }
 
@@ -454,7 +528,7 @@ export class ActivitySummarizer {
       kind: "daily",
       dateKey: targetDate,
       summary: firstSummarySentence,
-      stats: { report: finalMarkdown, skeleton, insights, reportGeneratedAt: Date.now(), reportStats },
+      stats: { report: finalMarkdown, skeleton, insights, dayIr, reportGeneratedAt: generatedAt, reportStats },
       model: modelUsed,
       isPartial: isToday
     });
@@ -466,7 +540,8 @@ export class ActivitySummarizer {
       isPartial: isToday,
       stats: reportStats,
       insights,
-      generatedAt: Date.now()
+      dayIr,
+      generatedAt
     };
   }
 
@@ -667,8 +742,12 @@ export class ActivitySummarizer {
     for (const chunk of chunks) {
       // 脱敏：此通道此前直接 JSON.stringify 拼进 prompt，无脱敏，
       // 会把 identifiers 里的密钥/Token（如 WAFFO_PRIVATE_KEY）送给 LLM。
-      // 单会话分析阶段走了 redactSensitiveText，这里必须对齐（AGENTS.md 隐私铁律）。
-      const rawPrompt = `以下是 ${dateKey} 的会话清单，请归并为若干核心主题。
+      const existingThemeNames = [...merged.values()].map((t) => t.name);
+      const existingHint =
+        existingThemeNames.length > 0
+          ? `\n前序批次已确立的主题名（语义一致时请优先复用，避免主题割裂）：${JSON.stringify(existingThemeNames)}\n`
+          : "";
+      const rawPrompt = `以下是 ${dateKey} 的会话清单，请归并为若干核心主题。${existingHint}
 
 ${JSON.stringify(chunk, null, 2)}`;
       const prompt = redactSensitiveText(rawPrompt).redacted;
@@ -1040,6 +1119,135 @@ ${JSON.stringify(chunk, null, 2)}`;
     lines.push("");
 
     return lines;
+  }
+
+  /**
+   * 构造单一事实源 DayIR，供 report.ts、CLI 与未来 Phase 3 Dossier/MCP 统一消费。
+   */
+  private buildDayIR(
+    clusters: ThemeCluster[],
+    dateKey: string,
+    stats: DayIR["stats"],
+    isPartial: boolean,
+    generatedAt: number
+  ): DayIR {
+    const sorted = [...clusters].sort((a, b) => b.totalMs - a.totalMs);
+    const themes: DayIRTheme[] = [];
+    const timeline: DayIRTimelineItem[] = [];
+    const usedIds = new Set<string>();
+
+    const makeThemeId = (raw: string, idx: number): string => {
+      const slug = raw
+        .toLowerCase()
+        .replace(/[^a-z0-9\u4e00-\u9fff_-]/g, "_")
+        .replace(/_+/g, "_")
+        .replace(/^_|_$/g, "") || `theme_${idx}`;
+      // CSS class 安全 ASCII 标识：若含中文则使用稳定短索引避免非法 selector
+      const safe = /^[a-z0-9_-]+$/.test(slug) ? slug : `t${idx}`;
+      let id = safe;
+      let suffix = 1;
+      while (usedIds.has(id)) {
+        id = `${safe}_${suffix++}`;
+      }
+      usedIds.add(id);
+      return id;
+    };
+
+    sorted.forEach((c, idx) => {
+      const name =
+        c.displayName ||
+        (c.key === "misc"
+          ? "其他零碎"
+          : c.project || c.topics[0] || c.sessions[0]?.row.analysisTitle || "日常专注");
+      const id = c.key === "misc" || name === "其他零碎" ? "misc" : makeThemeId(c.project || name, idx);
+      usedIds.add(id);
+
+      const narrative = (c.themeLines || [])
+        .map((t) => String(t || "").trim())
+        .filter(Boolean)
+        .join(" ");
+
+      const rawHighlights: string[] = [];
+      for (const s of c.sessions) {
+        for (const h of s.row.highlights || []) {
+          if (!rawHighlights.includes(h)) rawHighlights.push(h);
+        }
+      }
+      const highlights = this.dedupeHighlights(rawHighlights);
+
+      const outcomes: string[] = [];
+      if (c.entities.prs?.length) {
+        const merged = c.entities.prs.filter((p: any) => p.state === "merged" || p.merged);
+        if (merged.length) outcomes.push(`${merged.length} 个 PR 已合并`);
+      }
+      if (c.entities.versions?.length) {
+        const vers = c.entities.versions
+          .map((v: any) => (typeof v === "string" ? v : v?.label ?? v?.version ?? v?.name))
+          .filter(Boolean);
+        if (vers.length) outcomes.push(`涉及版本 ${vers.join("、")}`);
+      }
+      const commitLabels = new Set<string>();
+      for (const cm of c.entities.commits || []) {
+        const label = String(cm?.ref || cm?.label || "").trim();
+        if (label) commitLabels.add(label.slice(0, 20));
+      }
+      if (commitLabels.size) outcomes.push(`${commitLabels.size} 次提交`);
+
+      // 为 Phase 1/3 预留关键截图锚点（每个会话取首/尾未清理快照，上限 12）
+      const keySnapshotIds: string[] = [];
+      for (const s of c.sessions) {
+        const snaps = this.store.listSnapshotsForSession(s.row.id, 100).filter((sn) => sn.storageTier !== "purged" && sn.filePath);
+        if (snaps.length > 0) {
+          const picked = snaps.filter((sn) => sn.isKeyframe || sn.pinned);
+          const src = picked.length > 0 ? picked : [snaps[0], ...(snaps.length > 1 ? [snaps[snaps.length - 1]] : [])];
+          for (const sn of src) {
+            if (!keySnapshotIds.includes(sn.id) && keySnapshotIds.length < 12) {
+              keySnapshotIds.push(sn.id);
+            }
+          }
+        }
+      }
+
+      themes.push({
+        id,
+        name,
+        minutes: Math.round(c.totalMs / 60000),
+        narrative,
+        highlights,
+        outcomes,
+        sessionIds: c.sessions.map((s) => s.row.id),
+        keySnapshotIds
+      });
+
+      for (const s of c.sessions) {
+        const d = new Date(s.row.startedAt);
+        const startTime = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+        const durationMinutes = Math.max(1, Math.round(this.effectiveSessionDurationMs(s.row) / 60000));
+        const fallbackTitle = s.row.appNames?.[0] ? `在 ${s.row.appNames[0]} 中操作` : "日常专注折腾";
+        timeline.push({
+          sessionId: s.row.id,
+          startTime,
+          startedAt: s.row.startedAt,
+          durationMinutes,
+          title: s.row.analysisTitle || fallbackTitle,
+          themeId: id,
+          themeName: name,
+          apps: s.row.appNames || []
+        });
+      }
+    });
+
+    timeline.sort((a, b) => a.startedAt - b.startedAt);
+
+    return {
+      schemaVersion: 2,
+      dateKey,
+      generatedAt,
+      isPartial,
+      stats,
+      themes,
+      timeline
+    };
   }
 
   // 原生 Markdown 骨架生成器

@@ -75,22 +75,30 @@ otus export 2026-10-17
 # 1. 打印结构化 Markdown 复盘手记
 otus report [today|yesterday|YYYY-MM-DD]
 
-# 2. 查询今日活动会话与 OCR 关键词 (SQLite)
+# 2. 查询今日活动会话 (SQLite)
 sqlite3 ~/.otus/data.db "
-  SELECT s.id, time(s.started_at/1000, 'unixepoch', 'localtime'), 
+  SELECT s.id, time(s.started_at/1000, 'unixepoch', 'localtime'),
          (s.duration_ms/60000) || 'm', s.analysis_title, s.project
-  FROM sessions s
+  FROM activity_sessions s
   WHERE s.analysis_status = 'analyzed'
     AND date(s.started_at/1000, 'unixepoch', 'localtime') = date('now', 'localtime')
   ORDER BY s.started_at ASC;
 "
 
-# 3. 检索特定项目的 OCR 细节与排错记录
+# 3. 检索特定报错或关键词的 OCR 帧与快照元数据
 sqlite3 ~/.otus/data.db "
-  SELECT o.window_title, substr(o.ocr_text, 1, 200)
-  FROM ocr_records o
-  WHERE o.ocr_text LIKE '%error%' OR o.ocr_text LIKE '%failed%'
-  ORDER BY o.captured_at DESC LIMIT 10;
+  SELECT sn.window_title, sn.file_path, substr(o.text, 1, 200)
+  FROM activity_ocr_frames o
+  LEFT JOIN activity_snapshots sn ON sn.id = o.snapshot_id
+  WHERE o.text LIKE '%error%' OR o.text LIKE '%failed%'
+  ORDER BY o.created_at DESC LIMIT 10;
+"
+
+# 4. 查询已沉淀的长期记忆 / 踩坑 / 决策
+sqlite3 ~/.otus/data.db "
+  SELECT date_key, project, kind, content
+  FROM memory_notes
+  ORDER BY created_at DESC LIMIT 20;
 "
 ```
 
