@@ -139,19 +139,22 @@ func displayIDForCocoaPoint(_ p: NSPoint) -> CGDirectDisplayID {
     return best.id
 }
 
-/// 将 AX 全局逻辑点矩形转换为目标显示器输出图片的真实像素坐标（clamp 到图像范围内）。
+/// 将 AX 全局逻辑点矩形转换为目标显示器输出图片的真实像素坐标（先与显示器边界求交，防止左侧/顶部出界导致宽高偏大）。
 func axRectToOutputPixels(axRect: CGRect, displayID: CGDirectDisplayID, outWidth: Int, outHeight: Int) -> [String: Any]? {
     let dispBounds = CGDisplayBounds(displayID)
     guard dispBounds.width > 0, dispBounds.height > 0, outWidth > 0, outHeight > 0 else { return nil }
+    let visible = axRect.intersection(dispBounds)
+    guard !visible.isNull, visible.width > 0, visible.height > 0 else { return nil }
+
     let scaleX = Double(outWidth) / Double(dispBounds.width)
     let scaleY = Double(outHeight) / Double(dispBounds.height)
 
-    let relX = max(0.0, Double(axRect.origin.x - dispBounds.origin.x))
-    let relY = max(0.0, Double(axRect.origin.y - dispBounds.origin.y))
+    let relX = Double(visible.origin.x - dispBounds.origin.x)
+    let relY = Double(visible.origin.y - dispBounds.origin.y)
     let px = max(0, min(outWidth - 1, Int((relX * scaleX).rounded())))
     let py = max(0, min(outHeight - 1, Int((relY * scaleY).rounded())))
-    let pw = max(1, min(outWidth - px, Int((Double(axRect.size.width) * scaleX).rounded())))
-    let ph = max(1, min(outHeight - py, Int((Double(axRect.size.height) * scaleY).rounded())))
+    let pw = max(1, min(outWidth - px, Int((Double(visible.size.width) * scaleX).rounded())))
+    let ph = max(1, min(outHeight - py, Int((Double(visible.size.height) * scaleY).rounded())))
     return ["x": px, "y": py, "w": pw, "h": ph, "displayId": Int(displayID)]
 }
 
