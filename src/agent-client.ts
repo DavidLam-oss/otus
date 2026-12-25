@@ -48,6 +48,8 @@ export class OtusAgentClient {
   private buffer: string = "";
   private pending: Map<string, (resp: any) => void> = new Map();
   private stopping = false;
+  private restartTimer: NodeJS.Timeout | null = null;
+  private restartFailures = 0;
   public onEvent?: (ev: any) => void;
   public onReady?: (info: { screenAccess: boolean; axTrusted: boolean; heicSupported: boolean }) => void;
 
@@ -82,6 +84,7 @@ export class OtusAgentClient {
           continue;
         }
         if (msg.type === "ready") {
+          this.restartFailures = 0;
           this.onReady?.({
             screenAccess: !!msg.screenAccess,
             axTrusted: !!msg.axTrusted,
@@ -112,15 +115,33 @@ export class OtusAgentClient {
       this.pending.clear();
       for (const resolve of pending) resolve({ ok: false, status: "error", error: "agent_exited" });
       if (!this.stopping) {
-        console.warn("[OtusAgent] 进程意外退出");
+        this.scheduleRestart();
       }
     });
 
     return true;
   }
 
+  private scheduleRestart(): void {
+    if (this.restartTimer || this.stopping) return;
+    this.restartFailures = Math.min(this.restartFailures + 1, 10);
+    const delayMs = Math.min(60_000, 2000 * Math.pow(2, this.restartFailures - 1));
+    console.warn(`[OtusAgent] 进程意外退出，${Math.round(delayMs / 1000)}s 后自动重启（第 ${this.restartFailures} 次）`);
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null;
+      if (this.stopping) return;
+      if (!this.start()) {
+        this.scheduleRestart();
+      }
+    }, delayMs);
+  }
+
   public stop(): void {
     this.stopping = true;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
     if (this.proc) {
       try { this.proc.kill("SIGTERM"); } catch {}
       this.proc = null;

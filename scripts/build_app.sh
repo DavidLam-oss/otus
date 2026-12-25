@@ -155,12 +155,13 @@ cat > "$AGENT_APP/Contents/Info.plist" << 'PLIST'
     <key>LSBackgroundOnly</key><true/>
     <key>LSUIElement</key><true/>
     <key>NSScreenCaptureUsageDescription</key><string>OtusAgent captures full-screen local snapshots for your personal developer journal.</string>
+    <key>NSAccessibilityUsageDescription</key><string>OtusAgent reads focused window titles, document paths, and window bounds for journaling.</string>
     <key>NSAppleEventsUsageDescription</key><string>OtusAgent reads active browser URLs and tab titles for journaling.</string>
 </dict>
 </plist>
 PLIST
 xattr -cr "$AGENT_APP" 2>/dev/null || true
-codesign --force --deep -s - "$AGENT_APP" 2>/dev/null || true
+codesign --force --deep -s "${OTUS_CODESIGN_IDENTITY:--}" "$AGENT_APP" 2>/dev/null || true
 
 # 其余裸二进制同样需要清 provenance + adhoc 重签名，否则部分文件上会偶发
 # "load code signature error 2" 直接被系统杀掉。

@@ -185,15 +185,6 @@ export class ActivityRecorderService {
       };
       client.onEvent = (ev) => {
         this.handleInputLine({ ...ev, type: ev.event });
-        if (ev.event === "app_focus" && ev.documentPath) {
-          const s = this.ensureSession();
-          this.store.insertEvent(s.id, {
-            timestamp: ev.timestamp || Date.now(),
-            kind: "file_context",
-            appName: ev.appName || this.frontmost.appName,
-            data: { documentPath: redactSensitiveText(String(ev.documentPath)).redacted, windowTitle: ev.windowTitle || null }
-          });
-        }
       };
       if (client.start()) {
         this.agentClient = client;
@@ -727,6 +718,7 @@ export class ActivityRecorderService {
       this.screenLocked = false;
       this.prevHashHex = null;
       this.prevSnapshotPath = null;
+      this.agentClient?.resetDedup().catch(() => {});
       const s = this.ensureSession(type);
       this.store.insertEvent(s.id, { timestamp: ts, kind: type, appName: this.frontmost.appName });
       try {
@@ -783,12 +775,25 @@ export class ActivityRecorderService {
       this.scheduleTypingPauseCapture();
     } else if (type === "app_focus") {
       this.prevHashHex = null;
+      this.agentClient?.resetDedup().catch(() => {});
       this.store.insertEvent(session.id, {
         timestamp: ts,
         kind: "app_focus",
         appName: this.frontmost.appName,
         data: { bundleId: this.frontmost.bundleId, via: isPollFocus ? "poll" : "event" }
       });
+      // 若 OtusAgent 上报了 AXDocument（已通过 screenLocked 与敏感应用守卫），脱敏后记录 file_context
+      if (ev.documentPath) {
+        this.store.insertEvent(session.id, {
+          timestamp: ts,
+          kind: "file_context",
+          appName: this.frontmost.appName,
+          data: {
+            documentPath: redactSensitiveText(String(ev.documentPath)).redacted,
+            windowTitle: ev.windowTitle ? redactSensitiveText(String(ev.windowTitle)).redacted : null
+          }
+        });
+      }
       // 轮询焦点不是真实输入，不触发抓拍；真实切换才抓拍
       if (!isPollFocus) this.scheduleCapture("app_focus");
     }
@@ -903,9 +908,9 @@ export class ActivityRecorderService {
       const ext = this.config.snapshotFormat === "heic" ? "heic" : "jpg";
       const outPath = path.join(dateDir, `${Date.now()}_${trigger}.${ext}`);
       const frontmostSnap = { bundleId: this.frontmost.bundleId, appName: this.frontmost.appName };
-      this.snapshotsSinceLastOcr++;
       const ocrEveryN = Math.max(1, this.config.ocrEveryN || 1);
-      const shouldRunOcr = ocrEveryN === 1 || this.snapshotsSinceLastOcr >= ocrEveryN;
+      // 仅在 saved 之后才推进 snapshotsSinceLastOcr，避免 duplicate / 失败误增绕过节流
+      const shouldRunOcr = ocrEveryN === 1 || this.snapshotsSinceLastOcr + 1 >= ocrEveryN;
       try {
         const res = await this.agentClient.capture({
           trigger,
@@ -926,7 +931,7 @@ export class ActivityRecorderService {
         if (res.status !== "saved" || !res.filePath) {
           throw new Error(res.error || "agent_capture_failed");
         }
-        if (shouldRunOcr) this.snapshotsSinceLastOcr = 0;
+        this.snapshotsSinceLastOcr = shouldRunOcr ? 0 : this.snapshotsSinceLastOcr + 1;
         this.lastVisualActivityAt = Date.now();
         const safeTitle = res.windowTitle ? (redactSensitiveText(res.windowTitle).redacted || null) : null;
         const snapId = this.store.insertSnapshot(session.id, {

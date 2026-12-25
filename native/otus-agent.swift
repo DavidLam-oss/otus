@@ -107,13 +107,17 @@ func tiledPixelDiff(_ a: [UInt8], _ b: [UInt8], tolerance: Int) -> (global: Floa
     return (globalRatio, maxTileRatio)
 }
 
-// ── 2. AX 上下文提取（AXTitle + AXDocument + windowBounds） ──
+// ── 2. AX 上下文提取（AXTitle + AXDocument + windowBounds + CGDirectDisplayID） ──
 struct WindowContext {
     var title: String?
     var documentPath: String?
-    var bounds: [String: Any]?
-    var displayIndex: Int = 1
+    var axRect: CGRect?
+    var displayID: CGDirectDisplayID = CGMainDisplayID()
     var bundleId: String = ""
+}
+
+func displayIDForScreen(_ screen: NSScreen) -> CGDirectDisplayID {
+    return (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) ?? CGMainDisplayID()
 }
 
 func axRectToCocoa(_ rect: CGRect) -> CGRect {
@@ -122,17 +126,33 @@ func axRectToCocoa(_ rect: CGRect) -> CGRect {
     return CGRect(x: rect.origin.x, y: flippedY, width: rect.width, height: rect.height)
 }
 
-func displayIndexForCocoaPoint(_ p: NSPoint) -> Int {
+func displayIDForCocoaPoint(_ p: NSPoint) -> CGDirectDisplayID {
     let screens = NSScreen.screens
-    for (i, s) in screens.enumerated() where s.frame.contains(p) {
-        return i + 1
+    for s in screens where s.frame.contains(p) {
+        return displayIDForScreen(s)
     }
-    var best = (idx: 1, dist: CGFloat.infinity)
-    for (i, s) in screens.enumerated() {
+    var best: (id: CGDirectDisplayID, dist: CGFloat) = (CGMainDisplayID(), .infinity)
+    for s in screens {
         let d = hypot(p.x - s.frame.midX, p.y - s.frame.midY)
-        if d < best.dist { best = (i + 1, d) }
+        if d < best.dist { best = (displayIDForScreen(s), d) }
     }
-    return best.idx
+    return best.id
+}
+
+/// 将 AX 全局逻辑点矩形转换为目标显示器输出图片的真实像素坐标（clamp 到图像范围内）。
+func axRectToOutputPixels(axRect: CGRect, displayID: CGDirectDisplayID, outWidth: Int, outHeight: Int) -> [String: Any]? {
+    let dispBounds = CGDisplayBounds(displayID)
+    guard dispBounds.width > 0, dispBounds.height > 0, outWidth > 0, outHeight > 0 else { return nil }
+    let scaleX = Double(outWidth) / Double(dispBounds.width)
+    let scaleY = Double(outHeight) / Double(dispBounds.height)
+
+    let relX = max(0.0, Double(axRect.origin.x - dispBounds.origin.x))
+    let relY = max(0.0, Double(axRect.origin.y - dispBounds.origin.y))
+    let px = max(0, min(outWidth - 1, Int((relX * scaleX).rounded())))
+    let py = max(0, min(outHeight - 1, Int((relY * scaleY).rounded())))
+    let pw = max(1, min(outWidth - px, Int((Double(axRect.size.width) * scaleX).rounded())))
+    let ph = max(1, min(outHeight - py, Int((Double(axRect.size.height) * scaleY).rounded())))
+    return ["x": px, "y": py, "w": pw, "h": ph, "displayId": Int(displayID)]
 }
 
 func readWindowContext(bundleId: String? = nil) -> WindowContext {
@@ -153,12 +173,16 @@ func readWindowContext(bundleId: String? = nil) -> WindowContext {
     ctx.bundleId = app.bundleIdentifier ?? ""
 
     let appElem = AXUIElementCreateApplication(app.processIdentifier)
+    // 超时保护：防止卡死 App 挂死 OtusAgent 主 RunLoop
+    AXUIElementSetMessagingTimeout(appElem, 0.5)
+
     var winObj: AnyObject?
     if AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &winObj) != .success {
         _ = AXUIElementCopyAttributeValue(appElem, kAXMainWindowAttribute as CFString, &winObj)
     }
     guard let w = winObj else { return ctx }
     let winElem = w as! AXUIElement
+    AXUIElementSetMessagingTimeout(winElem, 0.5)
 
     var titleVal: AnyObject?
     if AXUIElementCopyAttributeValue(winElem, kAXTitleAttribute as CFString, &titleVal) == .success,
@@ -181,20 +205,10 @@ func readWindowContext(bundleId: String? = nil) -> WindowContext {
         if AXValueGetValue(posVal as! AXValue, .cgPoint, &pos),
            AXValueGetValue(sizeVal as! AXValue, .cgSize, &size),
            size.width > 0, size.height > 0 {
-            let cocoaRect = axRectToCocoa(CGRect(origin: pos, size: size))
-            let dispIdx = displayIndexForCocoaPoint(NSPoint(x: cocoaRect.midX, y: cocoaRect.midY))
-            ctx.displayIndex = dispIdx
-            let screen = NSScreen.screens[max(0, min(NSScreen.screens.count - 1, dispIdx - 1))]
-            // 转为相对目标屏幕左上角原点坐标，供导出裁窗使用
-            let relX = max(0, pos.x - (screen.frame.origin.x))
-            let relY = max(0, pos.y)
-            ctx.bounds = [
-                "x": Int(relX.rounded()),
-                "y": Int(relY.rounded()),
-                "w": Int(size.width.rounded()),
-                "h": Int(size.height.rounded()),
-                "display": dispIdx
-            ]
+            let axRect = CGRect(origin: pos, size: size)
+            let cocoaRect = axRectToCocoa(axRect)
+            ctx.axRect = axRect
+            ctx.displayID = displayIDForCocoaPoint(NSPoint(x: cocoaRect.midX, y: cocoaRect.midY))
         }
     }
     return ctx
@@ -289,21 +303,25 @@ func handleCaptureCommand(_ req: [String: Any]) {
     }
 
     Task {
-        let winCtx = readWindowContext(bundleId: bundleId)
+        // 在主线程读取 AppKit / AX 状态，保证线程安全
+        let winCtx = await MainActor.run { readWindowContext(bundleId: bundleId) }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard !content.displays.isEmpty else {
                 emitJSON(["v": 1, "id": reqId, "type": "capture_result", "status": "error", "error": "no_display"])
                 return
             }
-            let targetIdx = max(0, min(content.displays.count - 1, winCtx.displayIndex - 1))
-            let display = content.displays[targetIdx]
+            // 按 CGDirectDisplayID 精确匹配显示器，绝不依赖 NSScreen.screens 与 SCShareableContent 的下标顺序
+            let display = content.displays.first { $0.displayID == winCtx.displayID } ?? content.displays[0]
             let displayID = display.displayID
 
+            // 使用物理像素尺寸（Retina 2x），避免被压成 1x 逻辑点导致代码小字发虚
+            let physW = CGDisplayPixelsWide(displayID)
+            let physH = CGDisplayPixelsHigh(displayID)
             let filter = SCContentFilter(display: display, excludingWindows: [])
             let cfg = SCStreamConfiguration()
-            cfg.width = display.width
-            cfg.height = display.height
+            cfg.width = physW > 0 ? physW : display.width
+            cfg.height = physH > 0 ? physH : display.height
             cfg.showsCursor = true
             cfg.scalesToFit = false
 
@@ -371,7 +389,10 @@ func handleCaptureCommand(_ req: [String: Any]) {
                 ]
                 if let wt = winCtx.title { result["windowTitle"] = wt }
                 if let doc = winCtx.documentPath { result["documentPath"] = doc }
-                if let b = winCtx.bounds { result["windowBounds"] = b }
+                if let axRect = winCtx.axRect,
+                   let pxBounds = axRectToOutputPixels(axRect: axRect, displayID: displayID, outWidth: scaled.width, outHeight: scaled.height) {
+                    result["windowBounds"] = pxBounds
+                }
 
                 if runOcr {
                     ocrQueue.async {
@@ -418,12 +439,20 @@ DispatchQueue.global(qos: .userInteractive).async {
             }
         case "window_context":
             let bId = req["bundleId"] as? String
-            let ctx = readWindowContext(bundleId: bId)
-            var resp: [String: Any] = ["v": 1, "id": reqId, "type": "window_context_result", "ok": true, "bundleId": ctx.bundleId]
-            if let t = ctx.title { resp["windowTitle"] = t }
-            if let d = ctx.documentPath { resp["documentPath"] = d }
-            if let b = ctx.bounds { resp["windowBounds"] = b }
-            emitJSON(resp)
+            DispatchQueue.main.async {
+                let ctx = readWindowContext(bundleId: bId)
+                var resp: [String: Any] = ["v": 1, "id": reqId, "type": "window_context_result", "ok": true, "bundleId": ctx.bundleId, "displayId": Int(ctx.displayID)]
+                if let t = ctx.title { resp["windowTitle"] = t }
+                if let d = ctx.documentPath { resp["documentPath"] = d }
+                if let axRect = ctx.axRect {
+                    let physW = CGDisplayPixelsWide(ctx.displayID)
+                    let physH = CGDisplayPixelsHigh(ctx.displayID)
+                    if let pxBounds = axRectToOutputPixels(axRect: axRect, displayID: ctx.displayID, outWidth: physW, outHeight: physH) {
+                        resp["windowBounds"] = pxBounds
+                    }
+                }
+                emitJSON(resp)
+            }
         case "applescript":
             let b64 = (req["scriptBase64"] as? String) ?? ""
             scriptQueue.async {
@@ -501,7 +530,7 @@ nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: 
     let ctx = readWindowContext(bundleId: bundle)
     if let t = ctx.title { payload["windowTitle"] = t }
     if let d = ctx.documentPath { payload["documentPath"] = d }
-    if let b = ctx.bounds { payload["windowBounds"] = b }
+    payload["displayId"] = Int(ctx.displayID)
     emitJSON(payload)
 }
 
