@@ -7,6 +7,7 @@ import type { ActivitySession } from "./store.ts";
 import { defaultConfig, getLocalDateKey } from "./config.ts";
 import type { OtusConfig } from "./config.ts";
 import { redactSensitiveText } from "./redactor.ts";
+import { OtusAgentClient } from "./agent-client.ts";
 
 interface FrontmostApp {
   bundleId: string;
@@ -149,6 +150,9 @@ export class ActivityRecorderService {
   private windowTitleRestartTimer: NodeJS.Timeout | null = null;
   private windowTitleRestartFailures: number = 0;
 
+  // Phase 2b：统一原生 OtusAgent.app 客户端（仅 captureBackend === 'agent' 时启用）
+  private agentClient: OtusAgentClient | null = null;
+
   public onSessionClosed?: (session: ActivitySession) => void;
   public onWake?: () => void;
 
@@ -170,16 +174,43 @@ export class ActivityRecorderService {
     // 1. 确保 Swift 原生辅助二进制就绪
     await this.ensureSwiftBinaries();
 
-    // 2. 启动全局输入与焦点监听
-    if (this.config.enableInputMonitor) {
-      this.startInputMonitor();
+    // 2. 启动采集通道：'agent' 走统一 OtusAgent.app，'legacy' 走原有分散 helper
+    if (this.config.captureBackend === "agent") {
+      const appAgentBin = "/Applications/Otus.app/Contents/Resources/app/bin/OtusAgent.app/Contents/MacOS/OtusAgent";
+      const localAgentBin = path.join(this.config.binDir, "OtusAgent.app", "Contents", "MacOS", "OtusAgent");
+      const targetAgentBin = fs.existsSync(appAgentBin) ? appAgentBin : localAgentBin;
+      const client = new OtusAgentClient(targetAgentBin);
+      client.onReady = (info) => {
+        console.log(`[ActivityRecorder] OtusAgent ready (screen=${info.screenAccess}, ax=${info.axTrusted}, heic=${info.heicSupported})`);
+      };
+      client.onEvent = (ev) => {
+        this.handleInputLine({ ...ev, type: ev.event });
+        if (ev.event === "app_focus" && ev.documentPath) {
+          const s = this.ensureSession();
+          this.store.insertEvent(s.id, {
+            timestamp: ev.timestamp || Date.now(),
+            kind: "file_context",
+            appName: ev.appName || this.frontmost.appName,
+            data: { documentPath: redactSensitiveText(String(ev.documentPath)).redacted, windowTitle: ev.windowTitle || null }
+          });
+        }
+      };
+      if (client.start()) {
+        this.agentClient = client;
+      } else {
+        console.warn(`[ActivityRecorder] 未找到 OtusAgent 二进制 (${targetAgentBin})，回退到 legacy 模式`);
+      }
     }
 
-    // 2.1 启动窗口标题辅助进程（AXTitle，按需请求，不轮询）
-    this.startWindowTitleHelper();
-
-    // 3. 启动常驻浏览器 AppleScript 通道
-    this.startBrowserTabRunner();
+    if (!this.agentClient) {
+      if (this.config.enableInputMonitor) {
+        this.startInputMonitor();
+      }
+      // 2.1 启动窗口标题辅助进程（AXTitle，按需请求，不轮询）
+      this.startWindowTitleHelper();
+      // 3. 启动常驻浏览器 AppleScript 通道
+      this.startBrowserTabRunner();
+    }
 
     // 4. 定时心跳 (30s)
     this.heartbeatTimer = setInterval(() => {
@@ -258,6 +289,10 @@ export class ActivityRecorderService {
     this.browserResolvers = [];
     for (const r of pendingBrowser) r({ ok: false, error: "stopped" });
     this.stopWindowTitleHelper();
+    if (this.agentClient) {
+      this.agentClient.stop();
+      this.agentClient = null;
+    }
 
     this.closeCurrentSession("shutdown");
   }
@@ -862,6 +897,84 @@ export class ActivityRecorderService {
     const dateDir = path.join(this.config.snapshotsDir, dateKey);
     fs.mkdirSync(dateDir, { recursive: true });
 
+    const isHeartbeat = trigger === "heartbeat";
+    // Phase 2b：agent 后端走 ScreenCaptureKit 零拷贝 + 内存 8×5 判重 + 硬件 HEIC + 内存 OCR
+    if (this.agentClient && this.agentClient.isRunning()) {
+      const ext = this.config.snapshotFormat === "heic" ? "heic" : "jpg";
+      const outPath = path.join(dateDir, `${Date.now()}_${trigger}.${ext}`);
+      const frontmostSnap = { bundleId: this.frontmost.bundleId, appName: this.frontmost.appName };
+      this.snapshotsSinceLastOcr++;
+      const ocrEveryN = Math.max(1, this.config.ocrEveryN || 1);
+      const shouldRunOcr = ocrEveryN === 1 || this.snapshotsSinceLastOcr >= ocrEveryN;
+      try {
+        const res = await this.agentClient.capture({
+          trigger,
+          outPath,
+          format: this.config.snapshotFormat,
+          maxWidth: this.config.snapshotMaxWidth,
+          quality: this.config.snapshotFormat === "heic" ? 0.78 : this.config.snapshotQuality / 100,
+          runOcr: shouldRunOcr,
+          force: isHeartbeat,
+          languages: this.config.ocrLanguages,
+          bundleId: frontmostSnap.bundleId || undefined,
+          histThreshold: this.config.histogramChangeThreshold,
+          pixelThreshold: this.config.pixelDiffThreshold,
+          tiledThreshold: this.config.tiledDiffThreshold,
+          pixelTolerance: this.config.pixelTolerance
+        });
+        if (res.status === "duplicate") return;
+        if (res.status !== "saved" || !res.filePath) {
+          throw new Error(res.error || "agent_capture_failed");
+        }
+        if (shouldRunOcr) this.snapshotsSinceLastOcr = 0;
+        this.lastVisualActivityAt = Date.now();
+        const safeTitle = res.windowTitle ? (redactSensitiveText(res.windowTitle).redacted || null) : null;
+        const snapId = this.store.insertSnapshot(session.id, {
+          timestamp: Date.now(),
+          filePath: res.filePath,
+          width: res.width ?? 0,
+          height: res.height ?? 0,
+          sizeBytes: res.sizeBytes ?? 0,
+          trigger,
+          appName: frontmostSnap.appName,
+          windowTitle: safeTitle,
+          diffPct: typeof res.diffPct === "number" ? res.diffPct : null,
+          windowBounds: res.windowBounds ?? null
+        });
+        if (safeTitle) {
+          this.store.insertEvent(session.id, {
+            timestamp: Date.now(),
+            kind: "window_title",
+            appName: frontmostSnap.appName,
+            data: { title: safeTitle, source: "ax" }
+          });
+        }
+        if (res.documentPath) {
+          this.store.insertEvent(session.id, {
+            timestamp: Date.now(),
+            kind: "file_context",
+            appName: frontmostSnap.appName,
+            data: { documentPath: redactSensitiveText(res.documentPath).redacted, windowTitle: safeTitle }
+          });
+        }
+        if (shouldRunOcr && Array.isArray(res.ocrLines) && res.ocrLines.length > 0) {
+          this.processOcrOutput(snapId, session.id, JSON.stringify({ text: res.ocrText || "", lines: res.ocrLines }));
+        }
+        this.captureFailures = 0;
+        this.captureNextAllowedAt = 0;
+      } catch (err) {
+        this.captureFailures = Math.min(this.captureFailures + 1, 16);
+        const backoffMs = Math.min(30000, 500 * Math.pow(2, this.captureFailures - 1));
+        this.captureNextAllowedAt = Date.now() + backoffMs;
+        if (this.captureFailures <= 3) {
+          console.error(`[ActivityRecorder] OtusAgent capture failed (${this.captureFailures}/16):`, err);
+        }
+      } finally {
+        this.captureInFlight = false;
+      }
+      return;
+    }
+
     const tmpPath = path.join(this.config.tmpDir, `cap_${Date.now()}.jpg`);
     try {
       // 1. 系统原生静音截图
@@ -895,7 +1008,6 @@ export class ActivityRecorderService {
 
       // 2. 图像哈希判重 (避免连续多张一模一样的静止帧)
       // 心跳抓拍豁免：即使画面完全静止也保留快照，确保心跳会话不会退化为 0 快照空壳
-      const isHeartbeat = trigger === "heartbeat";
       const fileBuf = fs.readFileSync(tmpPath);
       const hashHex = crypto.createHash("md5").update(fileBuf).digest("hex");
       if (!isHeartbeat && this.prevHashHex === hashHex) {
@@ -1261,6 +1373,9 @@ export class ActivityRecorderService {
   }
 
   private runBrowserAppleScript(script: string, timeoutMs: number = 1500): Promise<{ ok: boolean; out?: string; code?: number; error?: string }> {
+    if (this.agentClient && this.agentClient.isRunning()) {
+      return this.agentClient.runAppleScript(script, timeoutMs);
+    }
     if (!this.browserTabProc || !this.browserTabProc.stdin) {
       return Promise.resolve({ ok: false, error: "helper_not_running" });
     }

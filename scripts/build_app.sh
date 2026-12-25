@@ -136,6 +136,32 @@ PLIST
 xattr -cr "$WT_APP" 2>/dev/null || true
 codesign --force --deep -s - "$WT_APP" 2>/dev/null || true
 
+# Phase 2b：构建统一原生感知与捕获守护进程 OtusAgent.app（ScreenCaptureKit + 硬件 HEIC + AX + 内存 OCR）
+AGENT_APP="$APP_DIR/bin/OtusAgent.app"
+AGENT_MACOS="$AGENT_APP/Contents/MacOS"
+mkdir -p "$AGENT_MACOS"
+swiftc -O "$SOURCE_DIR/native/otus-agent.swift" -o "$AGENT_MACOS/OtusAgent"
+cat > "$AGENT_APP/Contents/Info.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>OtusAgent</string>
+    <key>CFBundleIdentifier</key><string>com.davidlin.otus.agent</string>
+    <key>CFBundleName</key><string>OtusAgent</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>2.0.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSBackgroundOnly</key><true/>
+    <key>LSUIElement</key><true/>
+    <key>NSScreenCaptureUsageDescription</key><string>OtusAgent captures full-screen local snapshots for your personal developer journal.</string>
+    <key>NSAppleEventsUsageDescription</key><string>OtusAgent reads active browser URLs and tab titles for journaling.</string>
+</dict>
+</plist>
+PLIST
+xattr -cr "$AGENT_APP" 2>/dev/null || true
+codesign --force --deep -s - "$AGENT_APP" 2>/dev/null || true
+
 # 其余裸二进制同样需要清 provenance + adhoc 重签名，否则部分文件上会偶发
 # "load code signature error 2" 直接被系统杀掉。
 for b in otus-ocr otus-input-monitor otus-browser-tab otus-diff otus-perms otus-menu-bar otus-display-focus otus-redact-image; do

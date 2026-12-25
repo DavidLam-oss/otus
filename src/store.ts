@@ -919,6 +919,7 @@ export class ActivityStore {
     hashHex?: string | null;
     histogram?: string | null;
     diffPct?: number | null;
+    windowBounds?: WindowBounds | null;
   }): string {
     const id = `snap_${crypto.randomUUID()}`;
     const now = Date.now();
@@ -926,13 +927,13 @@ export class ActivityStore {
       INSERT INTO activity_snapshots (
         id, session_id, timestamp, file_path, width, height, size_bytes,
         trigger, app_name, window_title, hash_hex, histogram, diff_pct,
-        storage_tier, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'hot', ?)
+        window_bounds, storage_tier, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'hot', ?)
     `).run(
       id, sessionId, snap.timestamp, snap.filePath, snap.width ?? 0, snap.height ?? 0,
       snap.sizeBytes ?? 0, snap.trigger ?? "heartbeat", snap.appName ?? null,
       snap.windowTitle ?? null, snap.hashHex ?? null, snap.histogram ?? null,
-      snap.diffPct ?? null, now
+      snap.diffPct ?? null, snap.windowBounds ? JSON.stringify(snap.windowBounds) : null, now
     );
 
     const session = this.getSession(sessionId);

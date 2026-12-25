@@ -128,6 +128,10 @@ export interface OtusConfig {
   pixelTolerance: number;
   tiledDiffThreshold: number;
 
+  // 捕获后端（Phase 2b）：'legacy' 使用原有分散 helper；'agent' 使用统一 OtusAgent.app (ScreenCaptureKit + 硬件 HEIC + 内存 OCR)
+  captureBackend: "legacy" | "agent";
+  snapshotFormat: "jpg" | "heic";
+
   // 确定性工程信号（Git Watcher 扫描根目录，零轮询仅会话闭合时按 mtime 增量检测）
   gitWatchRoots: string[];
 
@@ -236,6 +240,9 @@ export const baseConfig: OtusConfig = {
   pixelTolerance: 30,             // 单像素灰度容差
   tiledDiffThreshold: 0.15,       // 局部 8×5 网格最大变化率阈值
 
+  captureBackend: "legacy",
+  snapshotFormat: "jpg",
+
   gitWatchRoots: [path.join(homeDir, "Documents/GitHub")],
 
   // 默认对齐本地 Magpie 网关，用户无 Magpie 时可通过 ~/.otus/config.json 或环境变量覆盖为任意 OpenAI 兼容服务
@@ -328,6 +335,8 @@ function clampConfig(cfg: OtusConfig): OtusConfig {
     pixelDiffThreshold: clampFloat(cfg.pixelDiffThreshold, 0.02, 0.001, 0.5),
     pixelTolerance: roundTo(cfg.pixelTolerance, 30, 0, 255),
     tiledDiffThreshold: clampFloat(cfg.tiledDiffThreshold, 0.15, 0.05, 0.8),
+    captureBackend: cfg.captureBackend === "agent" ? "agent" : "legacy",
+    snapshotFormat: cfg.snapshotFormat === "heic" ? "heic" : "jpg",
     gitWatchRoots: Array.isArray(cfg.gitWatchRoots) ? cfg.gitWatchRoots : [],
     // 合并窗口：过小则形同虚设，过大可能把不相关工作拼在一起
     mergeGapMs: roundTo(cfg.mergeGapMs, 300000, 60000, 1800000),
