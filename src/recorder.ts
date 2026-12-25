@@ -122,6 +122,7 @@ export class ActivityRecorderService {
   private browserTabBinPath: string = "";
   private imgDiffBinPath: string = "";
   private windowTitleBinPath: string = "";
+  private redactImageBinPath: string = "";
   // 多屏焦点判定：无状态、按需 spawn 的短命进程（见 native/display-focus.swift）
   private displayFocusBinPath: string = "";
   // 上次探测到的屏幕数量。仅用于「从单屏切到多屏」时清空判重状态，
@@ -329,6 +330,10 @@ export class ActivityRecorderService {
     try {
       this.store.closeSession(sess.id);
       const updated = this.store.getSession(sess.id) ?? sess;
+      // 确定性工程信号：会话闭合时按 mtime 增量检测本地仓库新增 Git Commit（零常驻轮询开销）
+      try {
+        this.collectGitCommitsForSession(updated);
+      } catch {}
       console.log(
         `[ActivityRecorder] Session closed (${reason}): ${updated.id} duration=${Math.round((updated.durationMs || 0) / 1000)}s events=${updated.eventCount} snapshots=${updated.snapshotCount}`
       );
@@ -352,6 +357,7 @@ export class ActivityRecorderService {
     this.browserTabBinPath = path.join(this.config.binDir, "otus-browser-tab");
     this.imgDiffBinPath = path.join(this.config.binDir, "otus-diff");
     this.displayFocusBinPath = path.join(this.config.binDir, "otus-display-focus");
+    this.redactImageBinPath = path.join(this.config.binDir, "otus-redact-image");
     // 窗口标题二进制：必须放在一个最小 .app bundle 内部。
     // 原因（macOS 实测）：裸的 adhoc 命令行二进制，即使被用户手动加入「辅助功能」，
     // 也常因 Gatekeeper / TCC 的 bundle 身份识别不稳定而拿不到 AX 权限，甚至被
@@ -384,6 +390,7 @@ export class ActivityRecorderService {
     compile("browser-tab.swift", this.browserTabBinPath);
     compile("img-diff.swift", this.imgDiffBinPath);
     compile("display-focus.swift", this.displayFocusBinPath);
+    compile("redact-image.swift", this.redactImageBinPath);
 
     // 构建 window-title 的 .app bundle：先 compile 到 app 内 MacOS 路径，再补 Info.plist 并签名整个 bundle。
     const wtSrc = path.join(nativeDir, "window-title.swift");
@@ -904,7 +911,7 @@ export class ActivityRecorderService {
           // otus-diff 退出码 0 代表画面高度相似 (duplicate)，退出码 1 代表有显著画面变化 (changed)
           execSync(
             `"${this.imgDiffBinPath}" "${this.prevSnapshotPath}" "${tmpPath}" ` +
-              `${this.config.histogramChangeThreshold} ${this.config.pixelDiffThreshold} ${this.config.pixelTolerance}`,
+              `${this.config.histogramChangeThreshold} ${this.config.pixelDiffThreshold} ${this.config.pixelTolerance} ${this.config.tiledDiffThreshold}`,
             { stdio: "pipe" }
           );
           fs.unlinkSync(tmpPath);
@@ -1013,22 +1020,110 @@ export class ActivityRecorderService {
     if (!fs.existsSync(this.ocrBinPath)) return;
     try {
       const langs = this.config.ocrLanguages.join(",");
-      const rawText = execSync(`"${this.ocrBinPath}" "${imgPath}" "${langs}"`, {
+      const rawOut = execSync(`"${this.ocrBinPath}" "${imgPath}" "${langs}" --json`, {
         encoding: "utf-8",
         maxBuffer: 10 * 1024 * 1024
       }).trim();
 
-      if (rawText && rawText.length > 5) {
-        // 原生 PII 脱敏 (自动识别并遮蔽私钥、各类 API Key、Token)
-        const { redacted, hits } = redactSensitiveText(rawText);
-        const hitCount = Object.values(hits).reduce((a, b) => a + b, 0);
-        if (hitCount > 0) {
-          console.log(`[ActivityRecorder] Redacted ${hitCount} sensitive token(s) from snapshot ${snapId}`);
+      let fullText = rawOut;
+      const sensitiveBoxes: Array<{ kind: string; x: number; y: number; w: number; h: number }> = [];
+
+      try {
+        const parsed = JSON.parse(rawOut) as {
+          text?: string;
+          lines?: Array<{ text?: string; box?: [number, number, number, number] }>;
+        };
+        if (parsed && Array.isArray(parsed.lines)) {
+          const safeLines: string[] = [];
+          for (const line of parsed.lines) {
+            const lineText = String(line?.text || "");
+            if (!lineText) continue;
+            const { redacted, hits } = redactSensitiveText(lineText);
+            safeLines.push(redacted);
+            const hitKinds = Object.keys(hits);
+            if (hitKinds.length > 0 && Array.isArray(line.box) && line.box.length === 4) {
+              const [x, y, w, h] = line.box;
+              sensitiveBoxes.push({ kind: hitKinds[0], x, y, w, h });
+            }
+          }
+          fullText = safeLines.join("\n").trim();
+        } else if (typeof parsed?.text === "string") {
+          fullText = redactSensitiveText(parsed.text).redacted.trim();
         }
-        this.store.insertOcrFrame(snapId, sessionId, redacted);
+      } catch {
+        // 兼容旧版纯文本 otus-ocr 输出
+        fullText = redactSensitiveText(rawOut).redacted.trim();
+      }
+
+      if (sensitiveBoxes.length > 0) {
+        this.store.setSnapshotSensitiveBoxes(snapId, sensitiveBoxes);
+        console.log(`[ActivityRecorder] Redacted ${sensitiveBoxes.length} sensitive box(es) in snapshot ${snapId}`);
+      }
+
+      if (fullText && fullText.length > 5) {
+        this.store.insertOcrFrame(snapId, sessionId, fullText);
       }
     } catch (err) {
       console.error("[ActivityRecorder] OCR failed for snapshot:", snapId, err);
+    }
+  }
+
+  /**
+   * 确定性 Git Commit 信号采集：仅在会话闭合时检查 gitWatchRoots 下
+   * `.git/logs/HEAD` 在本次会话时间窗内有更新的仓库（零后台轮询开销）。
+   */
+  private collectGitCommitsForSession(sess: ActivitySession): void {
+    const roots = this.config.gitWatchRoots || [];
+    if (roots.length === 0) return;
+    const sinceMs = sess.startedAt - 60_000;
+    const untilMs = (sess.endedAt ?? Date.now()) + 10_000;
+    const sinceSec = Math.floor(sinceMs / 1000);
+    const untilSec = Math.ceil(untilMs / 1000);
+
+    for (const root of roots) {
+      if (!fs.existsSync(root)) continue;
+      let entries: fs.Dirent[] = [];
+      try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { continue; }
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        const repoPath = path.join(root, ent.name);
+        const headLog = path.join(repoPath, ".git", "logs", "HEAD");
+        try {
+          if (!fs.existsSync(headLog)) continue;
+          const mtime = fs.statSync(headLog).mtimeMs;
+          if (mtime < sinceMs) continue;
+          const branch = execSync(`git -C "${repoPath}" rev-parse --abbrev-ref HEAD`, {
+            encoding: "utf-8",
+            timeout: 1500,
+            stdio: ["ignore", "pipe", "ignore"]
+          }).trim();
+          const logOut = execSync(
+            `git -C "${repoPath}" log --since=${sinceSec} --until=${untilSec} --pretty=format:"%h\t%ct\t%s" --shortstat -n 20`,
+            { encoding: "utf-8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }
+          ).trim();
+          if (!logOut) continue;
+          for (const block of logOut.split(/\n\n+/)) {
+            const lines = block.trim().split("\n");
+            const parts = lines[0].split("\t");
+            if (parts.length < 3) continue;
+            const [hash, ctStr, subject] = parts;
+            const files = lines.slice(1).join(" ").trim();
+            this.store.insertEvent(sess.id, {
+              timestamp: Number(ctStr) * 1000 || Date.now(),
+              kind: "git_commit",
+              appName: "Git",
+              data: {
+                repo: ent.name,
+                repoPath,
+                branch,
+                hash,
+                subject: redactSensitiveText(subject).redacted,
+                files
+              }
+            });
+          }
+        } catch {}
+      }
     }
   }
 

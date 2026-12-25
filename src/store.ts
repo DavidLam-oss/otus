@@ -838,7 +838,7 @@ export class ActivityStore {
       `).run(JSON.stringify([...apps]), now, sessionId);
     }
 
-    // 同步 FTS5 索引（仅高信号事件：browser_visit / window_title）
+    // 同步 FTS5 索引（高信号事件：browser_visit / window_title / git_commit）
     if (event.kind === "browser_visit" && event.data?.url) {
       this.upsertFtsEntry({
         entityType: "browser",
@@ -862,6 +862,18 @@ export class ActivityStore {
         project: session?.project ?? "",
         title: String(event.data.title || ""),
         body: ""
+      });
+    } else if (event.kind === "git_commit" && event.data?.subject) {
+      this.upsertFtsEntry({
+        entityType: "session",
+        entityId: id,
+        sessionId,
+        snapshotId: "",
+        timestamp: event.timestamp,
+        appName: "Git",
+        project: String(event.data.repo || session?.project || ""),
+        title: `${event.data.repo || ""} ${event.data.hash || ""} ${event.data.subject}`.trim(),
+        body: String(event.data.files || "")
       });
     }
   }
@@ -967,6 +979,12 @@ export class ActivityStore {
   public setSnapshotPinned(id: string, pinned: boolean): boolean {
     const res = this.db.prepare(`UPDATE activity_snapshots SET pinned = ? WHERE id = ?`).run(pinned ? 1 : 0, id);
     return (res?.changes ?? 0) > 0;
+  }
+
+  public setSnapshotSensitiveBoxes(id: string, boxes: SensitiveBox[]): void {
+    this.db
+      .prepare(`UPDATE activity_snapshots SET sensitive_boxes = ? WHERE id = ?`)
+      .run(boxes.length > 0 ? JSON.stringify(boxes) : null, id);
   }
 
   public setSessionKeyframesPinned(sessionId: string, pinned: boolean): number {

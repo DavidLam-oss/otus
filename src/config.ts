@@ -122,10 +122,14 @@ export interface OtusConfig {
   snapshotMaxWidth: number;
   snapshotQuality: number;
 
-  // 三级图像判重参数（对齐 Alma）
+  // 三级图像判重参数（对齐 Alma + 8×5 局部网格最大差分）
   histogramChangeThreshold: number;
   pixelDiffThreshold: number;
   pixelTolerance: number;
+  tiledDiffThreshold: number;
+
+  // 确定性工程信号（Git Watcher 扫描根目录，零轮询仅会话闭合时按 mtime 增量检测）
+  gitWatchRoots: string[];
 
   // LLM Config
   llmApiBase: string;
@@ -226,10 +230,13 @@ export const baseConfig: OtusConfig = {
   snapshotMaxWidth: 2560,
   snapshotQuality: 55,
 
-  // 三级图像判重默认参数（对齐 Alma v0.4.193）
+  // 三级图像判重默认参数（对齐 Alma v0.4.193 + 8×5 局部网格防吞报错弹窗）
   histogramChangeThreshold: 0.05, // 32-bin 直方图巴氏距离阈值
-  pixelDiffThreshold: 0.02,       // 像素差异比例阈值（变动 < 2% 视为重复）
+  pixelDiffThreshold: 0.02,       // 全局像素差异比例阈值
   pixelTolerance: 30,             // 单像素灰度容差
+  tiledDiffThreshold: 0.15,       // 局部 8×5 网格最大变化率阈值
+
+  gitWatchRoots: [path.join(homeDir, "Documents/GitHub")],
 
   // 默认对齐本地 Magpie 网关，用户无 Magpie 时可通过 ~/.otus/config.json 或环境变量覆盖为任意 OpenAI 兼容服务
   llmApiBase: "http://127.0.0.1:3425/v1",
@@ -320,6 +327,8 @@ function clampConfig(cfg: OtusConfig): OtusConfig {
     histogramChangeThreshold: clampFloat(cfg.histogramChangeThreshold, 0.05, 0.001, 0.5),
     pixelDiffThreshold: clampFloat(cfg.pixelDiffThreshold, 0.02, 0.001, 0.5),
     pixelTolerance: roundTo(cfg.pixelTolerance, 30, 0, 255),
+    tiledDiffThreshold: clampFloat(cfg.tiledDiffThreshold, 0.15, 0.05, 0.8),
+    gitWatchRoots: Array.isArray(cfg.gitWatchRoots) ? cfg.gitWatchRoots : [],
     // 合并窗口：过小则形同虚设，过大可能把不相关工作拼在一起
     mergeGapMs: roundTo(cfg.mergeGapMs, 300000, 60000, 1800000),
     mergeMaxDurationMs: roundTo(cfg.mergeMaxDurationMs, 180000, 30000, 1800000),
