@@ -2,7 +2,7 @@
   <img src="assets/logo.png" alt="Otus Logo" width="140" />
 </p>
 
-<h1 align="center">Otus (鸺鹠)</h1>
+<h1 align="center">Otus</h1>
 
 <p align="center">
   <strong>超轻量 macOS 原生后台静默记录与晚间个人折腾日记生成器</strong><br>

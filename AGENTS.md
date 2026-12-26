@@ -1,6 +1,6 @@
 # AGENTS.md · Guidelines for AI Agents & Future Sessions
 
-Welcome to **Otus (鸺鹠)**! This document provides crucial context, architectural constraints, and brand identity rules for all AI assistants, subagents, and automated workflows operating in this codebase.
+Welcome to **Otus**! This document provides crucial context, architectural constraints, and brand identity rules for all AI assistants, subagents, and automated workflows operating in this codebase.
 
 ---
 
