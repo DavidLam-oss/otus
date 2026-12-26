@@ -1,8 +1,9 @@
 name: check
 
 # 只守三件事：类型能过、Swift 能编、没偷偷加 npm 依赖。
-# 真正的业务逻辑（录屏 / OCR / LLM）在 CI 里跑不了——需要屏幕录制权限和真实数据，
-# 所以不做 e2e，也不追求覆盖率。这里的目标是「改坏了有人拦」。
+# 拆成两个并行 Job：
+#   - node-check 跑 ubuntu-latest（秒级反馈，不受 macOS arm64 runner 队列拥堵影响）；
+#   - swift-compile 跑 macos-latest（放宽超时至 30 分钟，避免队列排队直接超时失败）。
 on:
   push:
     branches: [main]
@@ -14,10 +15,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    # native/*.swift 全部 import Cocoa，只能在 macOS runner 上编。
-    runs-on: macos-latest
-    timeout-minutes: 15
+  node-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
 
@@ -47,6 +47,17 @@ jobs:
       - name: 类型检查
         run: npm run typecheck
 
+      - name: 数学自测
+        # scripts/test-math.mjs 已在失败时 process.exit(1)，可直接当测试用。
+        run: node --experimental-strip-types scripts/test-math.mjs
+
+  swift-compile:
+    # native/*.swift 全部 import Cocoa，只能在 macOS runner 上编。
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
       - name: Swift 全部编译
         run: |
           set -e
@@ -63,7 +74,3 @@ jobs:
             fi
           done
           exit $fail
-
-      - name: 数学自测
-        # scripts/test-math.mjs 已在失败时 process.exit(1)，可直接当测试用。
-        run: node --experimental-strip-types scripts/test-math.mjs

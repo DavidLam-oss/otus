@@ -203,10 +203,15 @@ export class ActivityRecorderService {
       this.startBrowserTabRunner();
     }
 
-    // 4. 定时心跳 (30s)
+    // 4. 定时心跳 (2min)
+    // 静默省资源：开着屏幕无操作且近期无画面变化时跳过心跳，避免空转写盘与新建空会话
     this.heartbeatTimer = setInterval(() => {
+      const now = Date.now();
+      const inputIdle = now - this.lastInputAt > this.config.idleThresholdMs;
+      const visualIdle = now - this.lastVisualActivityAt > this.config.visualActivityWindowMs;
+      if (inputIdle && visualIdle) return;
       this.maybeCapture("heartbeat").catch((err) =>
-        console.error("[ActivityRecorder] Heartbeat capture error:", err)
+        console.error(`[${this.logTs()}] [ActivityRecorder] Heartbeat capture error:`, err)
       );
     }, this.config.heartbeatIntervalMs);
 
@@ -905,6 +910,8 @@ export class ActivityRecorderService {
     fs.mkdirSync(dateDir, { recursive: true });
 
     const isHeartbeat = trigger === "heartbeat";
+    // 心跳仅在当前会话尚为 0 快照时才 force 一张首帧，其余走正常判重避免重复写入静止图
+    const forceFirstFrame = isHeartbeat && session.snapshotCount === 0;
     // Phase 2b：agent 后端走 ScreenCaptureKit 零拷贝 + 内存 8×5 判重 + 硬件 HEIC + 内存 OCR
     if (this.agentClient && this.agentClient.isRunning()) {
       const ext = this.config.snapshotFormat === "heic" ? "heic" : "jpg";
@@ -921,7 +928,7 @@ export class ActivityRecorderService {
           maxWidth: this.config.snapshotMaxWidth,
           quality: this.config.snapshotFormat === "heic" ? 0.78 : this.config.snapshotQuality / 100,
           runOcr: shouldRunOcr,
-          force: isHeartbeat,
+          force: forceFirstFrame,
           languages: this.config.ocrLanguages,
           bundleId: frontmostSnap.bundleId || undefined,
           histThreshold: this.config.histogramChangeThreshold,
@@ -1018,19 +1025,19 @@ export class ActivityRecorderService {
       }
 
       // 2. 图像哈希判重 (避免连续多张一模一样的静止帧)
-      // 心跳抓拍豁免：即使画面完全静止也保留快照，确保心跳会话不会退化为 0 快照空壳
+      // 仅在心跳且当前会话尚无任何快照时豁免判重，确保不会退化为 0 快照空壳
       const fileBuf = fs.readFileSync(tmpPath);
       const hashHex = crypto.createHash("md5").update(fileBuf).digest("hex");
-      if (!isHeartbeat && this.prevHashHex === hashHex) {
+      if (!forceFirstFrame && this.prevHashHex === hashHex) {
         fs.unlinkSync(tmpPath);
         return;
       }
 
       // 2.1 原生三级图像差分过滤（对齐 Alma + 8×5 局部网格最大差分）
-      // 同样豁免心跳触发；有变化时解析 stdout 中的 diffPct 供关键帧晋升与 Dossier 精选配图使用
+      // 有变化时解析 stdout 中的 diffPct 供关键帧晋升与 Dossier 精选配图使用
       let diffPct: number | null = null;
       if (
-        !isHeartbeat &&
+        !forceFirstFrame &&
         this.prevSnapshotPath &&
         fs.existsSync(this.prevSnapshotPath) &&
         fs.existsSync(this.imgDiffBinPath)
