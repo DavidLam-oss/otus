@@ -126,7 +126,7 @@ export class OtusAgentClient {
     if (this.restartTimer || this.stopping) return;
     this.restartFailures = Math.min(this.restartFailures + 1, 10);
     const delayMs = Math.min(60_000, 2000 * Math.pow(2, this.restartFailures - 1));
-    console.warn(`[OtusAgent] 进程意外退出，${Math.round(delayMs / 1000)}s 后自动重启（第 ${this.restartFailures} 次）`);
+    console.warn(`[${new Date().toISOString()}] [OtusAgent] 进程意外退出，${Math.round(delayMs / 1000)}s 后自动重启（第 ${this.restartFailures} 次）`);
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
       if (this.stopping) return;
@@ -182,7 +182,8 @@ export class OtusAgentClient {
   }
 
   public capture(req: AgentCaptureRequest): Promise<AgentCaptureResult> {
-    return this.request({ cmd: "capture", ...req }, req.runOcr ? 15_000 : 5000);
+    // 适当放宽超时，避免系统刚唤醒或编码/OCR 竞争时过早放弃产生孤儿文件
+    return this.request({ cmd: "capture", ...req }, req.runOcr ? 20_000 : 10_000);
   }
 
   public runAppleScript(script: string, timeoutMs = 2000): Promise<{ ok: boolean; out?: string; code?: number; error?: string }> {

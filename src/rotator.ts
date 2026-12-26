@@ -167,6 +167,11 @@ export class ActivityRotator {
         }
       }
 
+      // 阶段 5：清理孤儿文件（例如 capture 超时后延迟写盘、未被 DB 记录的 .heic/.jpg/.tmp）
+      const orphanRes = this.cleanupOrphanFiles(now);
+      deleted += orphanRes.deleted;
+      bytesFreed += orphanRes.bytesFreed;
+
       if (demoted || recompressed || deleted) {
         const freedKb = bytesFreed / 1024;
         const freedText = freedKb >= 1024 ? `${Math.round(freedKb / 1024)}MB` : `${Math.round(freedKb)}KB`;
@@ -181,6 +186,46 @@ export class ActivityRotator {
     }
 
     return { demoted, recompressed, deleted, bytesFreed };
+  }
+
+  /**
+   * 扫描 snapshots/YYYY-MM-DD/ 下的孤儿图片或 .tmp 残留：
+   * 仅清理修改时间距今 > 1 小时、且不在 activity_snapshots 有效记录中的文件，避免误删在途写入。
+   */
+  public cleanupOrphanFiles(now: number = Date.now(), minAgeMs: number = 3600_000): { deleted: number; bytesFreed: number } {
+    let deleted = 0;
+    let bytesFreed = 0;
+    const root = this.config.snapshotsDir;
+    if (!fs.existsSync(root)) return { deleted, bytesFreed };
+
+    const activePaths = this.store.listActiveSnapshotPaths();
+    const imgExtRe = /\.(heic|jpg|jpeg|png|tmp)$/i;
+    let dateDirs: fs.Dirent[] = [];
+    try { dateDirs = fs.readdirSync(root, { withFileTypes: true }); } catch { return { deleted, bytesFreed }; }
+
+    for (const d of dateDirs) {
+      if (!d.isDirectory() || !/^\d{4}-\d{2}-\d{2}$/.test(d.name)) continue;
+      const dirPath = path.join(root, d.name);
+      let files: string[] = [];
+      try { files = fs.readdirSync(dirPath); } catch { continue; }
+      for (const name of files) {
+        if (!imgExtRe.test(name)) continue;
+        const fullPath = path.join(dirPath, name);
+        if (activePaths.has(fullPath)) continue;
+        try {
+          const stat = fs.statSync(fullPath);
+          if (!stat.isFile()) continue;
+          if (now - stat.mtimeMs < minAgeMs) continue;
+          fs.unlinkSync(fullPath);
+          deleted++;
+          bytesFreed += stat.size;
+        } catch {}
+      }
+    }
+    if (deleted > 0) {
+      console.log(`[ActivityRotator] Cleaned ${deleted} orphan snapshot file(s) (${Math.round(bytesFreed / 1024)}KB)`);
+    }
+    return { deleted, bytesFreed };
   }
 
   /**

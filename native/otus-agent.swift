@@ -244,14 +244,28 @@ func downscaleIfNeeded(_ cgImage: CGImage, maxWidth: Int) -> CGImage {
 
 func writeImage(_ cgImage: CGImage, to path: String, format: String, quality: Double) -> Int? {
     let dir = (path as NSString).deletingLastPathComponent
-    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let fm = FileManager.default
+    try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let tmpPath = path + ".tmp"
     let utType = format == "heic" ? UTType.heic.identifier : UTType.jpeg.identifier
-    let url = URL(fileURLWithPath: path) as CFURL
-    guard let dest = CGImageDestinationCreateWithURL(url, utType as CFString, 1, nil) else { return nil }
+    let tmpUrl = URL(fileURLWithPath: tmpPath) as CFURL
+    guard let dest = CGImageDestinationCreateWithURL(tmpUrl, utType as CFString, 1, nil) else { return nil }
     let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: max(0.2, min(0.95, quality))]
     CGImageDestinationAddImage(dest, cgImage, opts as CFDictionary)
-    guard CGImageDestinationFinalize(dest) else { return nil }
-    let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+    guard CGImageDestinationFinalize(dest) else {
+        try? fm.removeItem(atPath: tmpPath)
+        return nil
+    }
+    do {
+        if fm.fileExists(atPath: path) {
+            try fm.removeItem(atPath: path)
+        }
+        try fm.moveItem(atPath: tmpPath, toPath: path)
+    } catch {
+        try? fm.removeItem(atPath: tmpPath)
+        return nil
+    }
+    let attrs = try? fm.attributesOfItem(atPath: path)
     return (attrs?[.size] as? NSNumber)?.intValue
 }
 
@@ -310,6 +324,7 @@ func handleCaptureCommand(_ req: [String: Any]) {
     }
 
     Task {
+        let tStart = CFAbsoluteTimeGetCurrent()
         // 在主线程读取 AppKit / AX 状态，保证线程安全
         let winCtx = await MainActor.run { readWindowContext(bundleId: bundleId) }
         do {
@@ -334,83 +349,100 @@ func handleCaptureCommand(_ req: [String: Any]) {
             cfg.scalesToFit = false
 
             let rawCg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            let scMs = Int(((CFAbsoluteTimeGetCurrent() - tStart) * 1000).rounded())
 
             visualQueue.async {
-                guard let thumb = makeThumbnail(rawCg) else {
-                    emitJSON(["v": 1, "id": reqId, "type": "capture_result", "status": "error", "error": "thumb_failed"])
-                    return
-                }
-                let hist = histogram32(thumb)
+                autoreleasepool {
+                    guard let thumb = makeThumbnail(rawCg) else {
+                        emitJSON(["v": 1, "id": reqId, "type": "capture_result", "status": "error", "error": "thumb_failed"])
+                        return
+                    }
+                    let hist = histogram32(thumb)
 
-                var isDup = false
-                var diffPct: Float = 1.0
-                var globalDiff: Float = 1.0
-                var maxTileDiff: Float = 1.0
+                    var isDup = false
+                    var diffPct: Float = 1.0
+                    var globalDiff: Float = 1.0
+                    var maxTileDiff: Float = 1.0
 
-                if !force, prevDisplayID == displayID, let pThumb = prevThumb, let pHist = prevHist {
-                    let hDist = bhattacharyyaDistance(hist, pHist)
-                    if hDist < histThresh {
-                        let d = tiledPixelDiff(pThumb, thumb, tolerance: tolerance)
-                        globalDiff = d.global
-                        maxTileDiff = d.maxTile
-                        diffPct = max(d.global, d.maxTile * 0.5)
-                        if d.global < pixThresh && d.maxTile < tileThresh {
-                            isDup = true
+                    if !force, prevDisplayID == displayID, let pThumb = prevThumb, let pHist = prevHist {
+                        let hDist = bhattacharyyaDistance(hist, pHist)
+                        if hDist < histThresh {
+                            let d = tiledPixelDiff(pThumb, thumb, tolerance: tolerance)
+                            globalDiff = d.global
+                            maxTileDiff = d.maxTile
+                            diffPct = max(d.global, d.maxTile * 0.5)
+                            if d.global < pixThresh && d.maxTile < tileThresh {
+                                isDup = true
+                            }
+                        } else {
+                            diffPct = hDist
+                            globalDiff = hDist
+                        }
+                    }
+
+                    if isDup {
+                        emitJSON([
+                            "v": 1, "id": reqId, "type": "capture_result", "status": "duplicate",
+                            "globalDiff": Double(globalDiff), "maxTileDiff": Double(maxTileDiff)
+                        ])
+                        return
+                    }
+
+                    prevThumb = thumb
+                    prevHist = hist
+                    prevDisplayID = displayID
+
+                    let tEncode = CFAbsoluteTimeGetCurrent()
+                    let scaled = downscaleIfNeeded(rawCg, maxWidth: maxWidth)
+                    guard let sizeBytes = writeImage(scaled, to: outPath, format: format, quality: quality) else {
+                        emitJSON(["v": 1, "id": reqId, "type": "capture_result", "status": "error", "error": "encode_failed"])
+                        return
+                    }
+                    let encodeMs = Int(((CFAbsoluteTimeGetCurrent() - tEncode) * 1000).rounded())
+
+                    var result: [String: Any] = [
+                        "v": 1,
+                        "id": reqId,
+                        "type": "capture_result",
+                        "status": "saved",
+                        "filePath": outPath,
+                        "width": scaled.width,
+                        "height": scaled.height,
+                        "sizeBytes": sizeBytes,
+                        "diffPct": Double(max(0, min(1, diffPct))),
+                        "globalDiff": Double(globalDiff),
+                        "maxTileDiff": Double(maxTileDiff),
+                        "bundleId": winCtx.bundleId
+                    ]
+                    if let wt = winCtx.title { result["windowTitle"] = wt }
+                    if let doc = winCtx.documentPath { result["documentPath"] = doc }
+                    if let axRect = winCtx.axRect,
+                       let pxBounds = axRectToOutputPixels(axRect: axRect, displayID: displayID, outWidth: scaled.width, outHeight: scaled.height) {
+                        result["windowBounds"] = pxBounds
+                    }
+
+                    if runOcr {
+                        ocrQueue.async {
+                            autoreleasepool {
+                                let tOcr = CFAbsoluteTimeGetCurrent()
+                                let ocr = runMemoryOcr(scaled, languages: langs)
+                                let ocrMs = Int(((CFAbsoluteTimeGetCurrent() - tOcr) * 1000).rounded())
+                                let totalMs = Int(((CFAbsoluteTimeGetCurrent() - tStart) * 1000).rounded())
+                                if totalMs >= 3000 {
+                                    fputs("[OtusAgent] slow capture total=\(totalMs)ms sc=\(scMs)ms enc=\(encodeMs)ms ocr=\(ocrMs)ms\n", stderr)
+                                }
+                                result["ocrText"] = ocr.text
+                                result["ocrLines"] = ocr.lines
+                                emitJSON(result)
+                            }
                         }
                     } else {
-                        diffPct = hDist
-                        globalDiff = hDist
-                    }
-                }
-
-                if isDup {
-                    emitJSON([
-                        "v": 1, "id": reqId, "type": "capture_result", "status": "duplicate",
-                        "globalDiff": Double(globalDiff), "maxTileDiff": Double(maxTileDiff)
-                    ])
-                    return
-                }
-
-                prevThumb = thumb
-                prevHist = hist
-                prevDisplayID = displayID
-
-                let scaled = downscaleIfNeeded(rawCg, maxWidth: maxWidth)
-                guard let sizeBytes = writeImage(scaled, to: outPath, format: format, quality: quality) else {
-                    emitJSON(["v": 1, "id": reqId, "type": "capture_result", "status": "error", "error": "encode_failed"])
-                    return
-                }
-
-                var result: [String: Any] = [
-                    "v": 1,
-                    "id": reqId,
-                    "type": "capture_result",
-                    "status": "saved",
-                    "filePath": outPath,
-                    "width": scaled.width,
-                    "height": scaled.height,
-                    "sizeBytes": sizeBytes,
-                    "diffPct": Double(max(0, min(1, diffPct))),
-                    "globalDiff": Double(globalDiff),
-                    "maxTileDiff": Double(maxTileDiff),
-                    "bundleId": winCtx.bundleId
-                ]
-                if let wt = winCtx.title { result["windowTitle"] = wt }
-                if let doc = winCtx.documentPath { result["documentPath"] = doc }
-                if let axRect = winCtx.axRect,
-                   let pxBounds = axRectToOutputPixels(axRect: axRect, displayID: displayID, outWidth: scaled.width, outHeight: scaled.height) {
-                    result["windowBounds"] = pxBounds
-                }
-
-                if runOcr {
-                    ocrQueue.async {
-                        let ocr = runMemoryOcr(scaled, languages: langs)
-                        result["ocrText"] = ocr.text
-                        result["ocrLines"] = ocr.lines
+                        let totalMs = Int(((CFAbsoluteTimeGetCurrent() - tStart) * 1000).rounded())
+                        if totalMs >= 3000 {
+                            fputs("[OtusAgent] slow capture total=\(totalMs)ms sc=\(scMs)ms enc=\(encodeMs)ms\n", stderr)
+                        }
                         emitJSON(result)
                     }
-                } else {
-                    emitJSON(result)
                 }
             }
         } catch {

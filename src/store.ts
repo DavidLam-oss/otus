@@ -1158,6 +1158,14 @@ export class ActivityStore {
     return row?.total || 0;
   }
 
+  /** 全部未清理快照文件的磁盘路径集合（供轮转器清理孤儿文件使用） */
+  public listActiveSnapshotPaths(): Set<string> {
+    const rows = this.db
+      .prepare(`SELECT file_path FROM activity_snapshots WHERE storage_tier != 'purged' AND file_path != ''`)
+      .all() as Array<{ file_path: string }>;
+    return new Set(rows.map((r) => r.file_path));
+  }
+
   public insertOcrFrame(snapshotId: string, sessionId: string, text: string): string {
     const id = `ocr_${crypto.randomUUID()}`;
     const now = Date.now();
@@ -1517,8 +1525,11 @@ export class ActivityStore {
   }
 
   /**
-   * 自动关键帧晋升（Phase 1）：
-   * 规则：① 会话首/尾稳定帧；② 画面跳变 diffPct >= 0.15；③ 关联 OCR 命中报错/测试/PR/提交关键词。
+   * 自动关键帧晋升（Phase 1，已收紧阈值防止 60%+ 膨胀）：
+   * 规则：
+   *   ① 会话首/尾稳定帧；
+   *   ② 关联 OCR 命中报错/测试/PR/提交关键词；
+   *   ③ 显著画面跳变（diffPct >= 0.50），且纯视觉跳变每会话最多晋升 5 帧（尽量间隔 ≥ 60s）。
    */
   public promoteSessionKeyframes(sessionId: string): number {
     const snaps = this.listSnapshotsForSession(sessionId, 500).filter((s) => s.storageTier !== "purged");
@@ -1527,14 +1538,25 @@ export class ActivityStore {
     const toPromote = new Set<string>();
     toPromote.add(snaps[0].id);
     if (snaps.length > 1) toPromote.add(snaps[snaps.length - 1].id);
-    for (const sn of snaps) {
-      if ((sn.diffPct ?? 0) >= 0.15) toPromote.add(sn.id);
-    }
 
     const highSignalRe = /\b(error|failed|exception|fatal|panic|pass(?:ed)?|git commit|pull request|merged|deploy)\b|报错|失败|已合并|修复完成|通过/i;
     const ocrs = this.listOcrForSession(sessionId, 500);
     for (const o of ocrs) {
       if (highSignalRe.test(o.text)) toPromote.add(o.snapshotId);
+    }
+
+    // 纯视觉跳变限额：只取 diffPct >= 0.50 且最高的最多 5 帧，相邻间隔 ≥ 60s
+    const MAX_VISUAL_KEYFRAMES = 5;
+    const MIN_VISUAL_GAP_MS = 60_000;
+    const visualCandidates = snaps
+      .filter((sn) => !toPromote.has(sn.id) && (sn.diffPct ?? 0) >= 0.5)
+      .sort((a, b) => (b.diffPct ?? 0) - (a.diffPct ?? 0));
+    const chosenVisualTs: number[] = [];
+    for (const cand of visualCandidates) {
+      if (chosenVisualTs.length >= MAX_VISUAL_KEYFRAMES) break;
+      if (chosenVisualTs.some((t) => Math.abs(t - cand.timestamp) < MIN_VISUAL_GAP_MS)) continue;
+      toPromote.add(cand.id);
+      chosenVisualTs.push(cand.timestamp);
     }
 
     let promoted = 0;

@@ -718,6 +718,8 @@ export class ActivityRecorderService {
       this.screenLocked = false;
       this.prevHashHex = null;
       this.prevSnapshotPath = null;
+      // 唤醒/解锁后留出 1.5s 缓冲，让 WindowServer 完成锁屏安全上下文切换，避免 transient TCC/timeout
+      this.captureNextAllowedAt = Math.max(this.captureNextAllowedAt, Date.now() + 1500);
       this.agentClient?.resetDedup().catch(() => {});
       const s = this.ensureSession(type);
       this.store.insertEvent(s.id, { timestamp: ts, kind: type, appName: this.frontmost.appName });
@@ -782,8 +784,8 @@ export class ActivityRecorderService {
         appName: this.frontmost.appName,
         data: { bundleId: this.frontmost.bundleId, via: isPollFocus ? "poll" : "event" }
       });
-      // 若 OtusAgent 上报了 AXDocument（已通过 screenLocked 与敏感应用守卫），脱敏后记录 file_context
-      if (ev.documentPath) {
+      // 若 OtusAgent 上报了 AXDocument（已通过锁屏/敏感 App 守卫，且排除浏览器 URL/OAuth 参数），脱敏后记录 file_context
+      if (ev.documentPath && this.shouldRecordFileContext(this.frontmost.appName, String(ev.documentPath))) {
         this.store.insertEvent(session.id, {
           timestamp: ts,
           kind: "file_context",
@@ -954,7 +956,7 @@ export class ActivityRecorderService {
             data: { title: safeTitle, source: "ax" }
           });
         }
-        if (res.documentPath) {
+        if (res.documentPath && this.shouldRecordFileContext(frontmostSnap.appName, res.documentPath)) {
           this.store.insertEvent(session.id, {
             timestamp: Date.now(),
             kind: "file_context",
@@ -968,11 +970,15 @@ export class ActivityRecorderService {
         this.captureFailures = 0;
         this.captureNextAllowedAt = 0;
       } catch (err) {
+        // 清理超时或失败时可能已落盘的孤儿文件 / .tmp
+        for (const candidate of [outPath, `${outPath}.tmp`]) {
+          try { if (fs.existsSync(candidate)) fs.unlinkSync(candidate); } catch {}
+        }
         this.captureFailures = Math.min(this.captureFailures + 1, 16);
         const backoffMs = Math.min(30000, 500 * Math.pow(2, this.captureFailures - 1));
         this.captureNextAllowedAt = Date.now() + backoffMs;
         if (this.captureFailures <= 3) {
-          console.error(`[ActivityRecorder] OtusAgent capture failed (${this.captureFailures}/16):`, err);
+          console.error(`[${this.logTs()}] [ActivityRecorder] OtusAgent capture failed (${this.captureFailures}/16):`, err);
         }
       } finally {
         this.captureInFlight = false;
@@ -1291,12 +1297,15 @@ export class ActivityRecorderService {
           }).trim();
           const logOut = execFileSync(
             "git",
-            ["-C", repoPath, "log", `--since=${sinceSec}`, `--until=${untilSec}`, "--pretty=format:%h%x09%ct%x09%s", "--shortstat", "-n", "20"],
+            ["-C", repoPath, "log", `--since=${sinceSec}`, `--until=${untilSec}`, "--pretty=format:%x1e%h%x09%ct%x09%s", "--shortstat", "-n", "20"],
             { encoding: "utf-8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }
           ).trim();
           if (!logOut) continue;
-          for (const block of logOut.split(/\n\n+/)) {
-            const lines = block.trim().split("\n");
+          // 用 %x1e 记录分隔符切分，防止 merge commit（无 --shortstat 空行）吞并下一条 commit
+          for (const block of logOut.split("\x1e")) {
+            const trimmed = block.trim();
+            if (!trimmed) continue;
+            const lines = trimmed.split("\n");
             const parts = lines[0].split("\t");
             if (parts.length < 3) continue;
             const [hash, ctStr, ...subjectRest] = parts;
@@ -1307,7 +1316,7 @@ export class ActivityRecorderService {
               continue;
             }
             this.recordedGitCommits.add(dedupKey);
-            const files = lines.slice(1).join(" ").trim();
+            const files = lines.slice(1).map((l) => l.trim()).filter(Boolean).join(" ");
             this.store.insertEvent(sess.id, {
               timestamp: Number(ctStr) * 1000 || Date.now(),
               kind: "git_commit",
@@ -1428,9 +1437,21 @@ export class ActivityRecorderService {
     return this.isBrowserAppName(this.frontmost.appName);
   }
 
+  private logTs(): string {
+    return new Date().toISOString();
+  }
+
+  private shouldRecordFileContext(appName: string, docPath: string): boolean {
+    if (this.isBrowserAppName(appName)) return false;
+    const p = docPath.trim().toLowerCase();
+    if (!p) return false;
+    if (/^(https?|chrome|arc|about|edge|brave|vivaldi):/.test(p)) return false;
+    return true;
+  }
+
   // 判断给定 App 名是否属于浏览器（纯函数：不读 this.frontmost，供快照后判断用）。
   private isBrowserAppName(appName: string): boolean {
-    const browserNames = ["Google Chrome", "Safari", "Arc", "Brave Browser", "Microsoft Edge", "Firefox"];
+    const browserNames = ["Google Chrome", "Safari", "Arc", "Brave Browser", "Microsoft Edge", "Firefox", "Comet"];
     return browserNames.some((b) => appName.toLowerCase().includes(b.toLowerCase()));
   }
 

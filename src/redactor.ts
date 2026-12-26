@@ -66,6 +66,11 @@ export const REDACTION_RULES: RedactionRule[] = [
   {
     kind: "SECRET_ASSIGN",
     regex: /\b([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE)[A-Za-z0-9_]*\s*[:=]\s*)["']?([^\s"',]{8,})["']?/gi
+  },
+  // 11. OAuth / 鉴权 URL 查询参数（如 code_challenge / client_id / state / nonce / access_token）
+  {
+    kind: "OAUTH_PARAM",
+    regex: /([?&](?:code|code_challenge|code_verifier|client_id|client_secret|state|nonce|access_token|id_token|refresh_token)=)([^&#\s"']+)/gi
   }
 ];
 
@@ -79,9 +84,8 @@ export function redactSensitiveText(text: string): { redacted: string; hits: Rec
     const rx = new RegExp(rule.regex.source, rule.regex.flags);
     output = output.replace(rx, (...args) => {
       hits[rule.kind] = (hits[rule.kind] ?? 0) + 1;
-      // SECRET_ASSIGN 有捕获组：保留第 1 组（变量名+赋值符），只遮蔽值。
-      // groups 参数位于末尾，可能带 trailing offset/string；取第一个捕获组。
-      if (rule.kind === "SECRET_ASSIGN" && typeof args[1] === "string") {
+      // SECRET_ASSIGN / OAUTH_PARAM 有捕获组：保留第 1 组（前缀+分隔符），只遮蔽值。
+      if ((rule.kind === "SECRET_ASSIGN" || rule.kind === "OAUTH_PARAM") && typeof args[1] === "string") {
         return `${args[1]}[REDACTED:${rule.kind}]`;
       }
       if (rule.kind === "URL_CREDENTIALS" && typeof args[1] === "string") {
