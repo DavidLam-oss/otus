@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.png" alt="Otus Logo" width="128" />
+  <img src="https://cdn.jsdelivr.net/gh/DavidLam-oss/otus@main/assets/logo.png" alt="Otus Logo" width="128" />
 </p>
 
 <h1 align="center">Otus</h1>
@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/en-overview.png" alt="Otus Daily Developer Journal Overview" width="100%" />
+  <img src="https://cdn.jsdelivr.net/gh/DavidLam-oss/otus@main/assets/screenshots/en-overview.png" alt="Otus Daily Developer Journal Overview" width="100%" />
 </p>
 
 ---
@@ -49,21 +49,21 @@ You spend hours coding, debugging, researching, and switching tools. By the next
 Switch the 180-slot matrix from focus intensity (green) to clustered themes (color) to see exactly how your day broke down across projects and tools.
 
 <p align="center">
-  <img src="assets/screenshots/en-themes-color.png" alt="Otus Color-Coded Theme Spectrum Heatmap" width="100%" />
+  <img src="https://cdn.jsdelivr.net/gh/DavidLam-oss/otus@main/assets/screenshots/en-themes-color.png" alt="Otus Color-Coded Theme Spectrum Heatmap" width="100%" />
 </p>
 
 ### Thematic Deep Dive & Workflow Insights
 Every evening, Otus synthesizes what you actually produced—along with observations about how you used your tools (no judgmental productivity scores).
 
 <p align="center">
-  <img src="assets/screenshots/en-insights.png" alt="Otus Thematic Deep Dive and Workflow Insights" width="100%" />
+  <img src="https://cdn.jsdelivr.net/gh/DavidLam-oss/otus@main/assets/screenshots/en-insights.png" alt="Otus Thematic Deep Dive and Workflow Insights" width="100%" />
 </p>
 
 ### From Raw Work → Personal Context → Publishable Draft
 Connect Otus to your AI agent via `otus mcp` (or the built-in skill in `.agents/skills/otus-journal/`) to turn messy multi-day tinkering into structured drafts backed by real screenshots and commits.
 
 <p align="center">
-  <img src="assets/screenshots/en-agent-workflow.png" alt="Otus Agent MCP and Dossier Workflow" width="100%" />
+  <img src="https://cdn.jsdelivr.net/gh/DavidLam-oss/otus@main/assets/screenshots/en-agent-workflow.png" alt="Otus Agent MCP and Dossier Workflow" width="100%" />
 </p>
 
 ---

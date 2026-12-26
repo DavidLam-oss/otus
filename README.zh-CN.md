@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.png" alt="Otus Logo" width="128" />
+  <img src="https://cdn.jsdelivr.net/gh/DavidLam-oss/otus@main/assets/logo.png" alt="Otus Logo" width="128" />
 </p>
 
 <h1 align="center">Otus</h1>
@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/zh-overview.png" alt="Otus 个人折腾日记总览" width="100%" />
+  <img src="https://cdn.jsdelivr.net/gh/DavidLam-oss/otus@main/assets/screenshots/zh-overview.png" alt="Otus 个人折腾日记总览" width="100%" />
 </p>
 
 ---
@@ -49,21 +49,21 @@
 右上角一键在「专注度（绿）」和「主题光谱（彩）」之间切换，一眼看清全天时间是如何分布在各个项目与主题里的。
 
 <p align="center">
-  <img src="assets/screenshots/zh-themes-color.png" alt="Otus 彩色主题光谱热力图" width="100%" />
+  <img src="https://cdn.jsdelivr.net/gh/DavidLam-oss/otus@main/assets/screenshots/zh-themes-color.png" alt="Otus 彩色主题光谱热力图" width="100%" />
 </p>
 
 ### 主题深度折腾记录 & 工作流洞察
 只忠实陈述你当天**实际产出了什么**和**怎么用工具的**，不做「注意力被切碎」「需要强制休息」之类的评判式说教。
 
 <p align="center">
-  <img src="assets/screenshots/zh-insights.png" alt="Otus 主题深度记录与工作流洞察" width="100%" />
+  <img src="https://cdn.jsdelivr.net/gh/DavidLam-oss/otus@main/assets/screenshots/zh-insights.png" alt="Otus 主题深度记录与工作流洞察" width="100%" />
 </p>
 
 ### 从日常折腾 → 个人 Context → 可直接成文
 通过 `otus mcp`（或仓库内置的 `.agents/skills/otus-journal/` Skill），直接让 Agent 基于你的真实工作轨迹生成复盘和教程草稿。
 
 <p align="center">
-  <img src="assets/screenshots/zh-agent-workflow.png" alt="Otus Agent MCP 与图文素材包工作流" width="100%" />
+  <img src="https://cdn.jsdelivr.net/gh/DavidLam-oss/otus@main/assets/screenshots/zh-agent-workflow.png" alt="Otus Agent MCP 与图文素材包工作流" width="100%" />
 </p>
 
 ---
