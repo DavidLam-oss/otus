@@ -453,8 +453,10 @@ DispatchQueue.global(qos: .userInteractive).async {
                 if let t = ctx.title { resp["windowTitle"] = t }
                 if let d = ctx.documentPath { resp["documentPath"] = d }
                 if let axRect = ctx.axRect {
-                    let physW = CGDisplayPixelsWide(ctx.displayID)
-                    let physH = CGDisplayPixelsHigh(ctx.displayID)
+                    let dispBounds = CGDisplayBounds(ctx.displayID)
+                    let scale = max(1.0, ctx.backingScaleFactor)
+                    let physW = Int((dispBounds.width * scale).rounded())
+                    let physH = Int((dispBounds.height * scale).rounded())
                     if let pxBounds = axRectToOutputPixels(axRect: axRect, displayID: ctx.displayID, outWidth: physW, outHeight: physH) {
                         resp["windowBounds"] = pxBounds
                     }
