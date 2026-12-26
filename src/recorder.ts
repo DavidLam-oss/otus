@@ -99,6 +99,8 @@ export class ActivityRecorderService {
 
   // OCR 降频：每 N 张快照才执行一次识别
   private snapshotsSinceLastOcr: number = 0;
+  // 唤醒 / 插拔扩展屏后的首帧跳过 Vision OCR，避免与 WindowServer 抢资源导致卡顿
+  private skipOcrNextCapture: boolean = false;
 
   // 闲置降频：连续跳过的次数
   private visualIdleTicks: number = 0;
@@ -719,12 +721,22 @@ export class ActivityRecorderService {
       return;
     }
 
+    if (type === "displays_changed") {
+      // 插拔扩展屏时 WindowServer 会重新协商缩放与重排窗口，静默缓冲 5s 且首帧跳过 OCR
+      this.prevHashHex = null;
+      this.prevSnapshotPath = null;
+      this.skipOcrNextCapture = true;
+      this.captureNextAllowedAt = Math.max(this.captureNextAllowedAt, Date.now() + 5000);
+      return;
+    }
+
     if (type === "unlock" || type === "wake" || type === "screens_wake") {
       this.screenLocked = false;
       this.prevHashHex = null;
       this.prevSnapshotPath = null;
-      // 唤醒/解锁后留出 1.5s 缓冲，让 WindowServer 完成锁屏安全上下文切换，避免 transient TCC/timeout
-      this.captureNextAllowedAt = Math.max(this.captureNextAllowedAt, Date.now() + 1500);
+      // 唤醒/解锁后留出 4s 缓冲并让首帧跳过 OCR，避免与 WindowServer 恢复期争抢 GPU/Media Engine
+      this.skipOcrNextCapture = true;
+      this.captureNextAllowedAt = Math.max(this.captureNextAllowedAt, Date.now() + 4000);
       this.agentClient?.resetDedup().catch(() => {});
       const s = this.ensureSession(type);
       this.store.insertEvent(s.id, { timestamp: ts, kind: type, appName: this.frontmost.appName });
@@ -919,7 +931,8 @@ export class ActivityRecorderService {
       const frontmostSnap = { bundleId: this.frontmost.bundleId, appName: this.frontmost.appName };
       const ocrEveryN = Math.max(1, this.config.ocrEveryN || 1);
       // 仅在 saved 之后才推进 snapshotsSinceLastOcr，避免 duplicate / 失败误增绕过节流
-      const shouldRunOcr = ocrEveryN === 1 || this.snapshotsSinceLastOcr + 1 >= ocrEveryN;
+      // 唤醒 / 插拔显示器后的首帧强制跳过 OCR，减少 WindowServer 高负载期卡顿
+      const shouldRunOcr = !this.skipOcrNextCapture && (ocrEveryN === 1 || this.snapshotsSinceLastOcr + 1 >= ocrEveryN);
       try {
         const res = await this.agentClient.capture({
           trigger,
@@ -940,7 +953,11 @@ export class ActivityRecorderService {
         if (res.status !== "saved" || !res.filePath) {
           throw new Error(res.error || "agent_capture_failed");
         }
-        this.snapshotsSinceLastOcr = shouldRunOcr ? 0 : this.snapshotsSinceLastOcr + 1;
+        if (this.skipOcrNextCapture) {
+          this.skipOcrNextCapture = false;
+        } else {
+          this.snapshotsSinceLastOcr = shouldRunOcr ? 0 : this.snapshotsSinceLastOcr + 1;
+        }
         this.lastVisualActivityAt = Date.now();
         const safeTitle = res.windowTitle ? (redactSensitiveText(res.windowTitle).redacted || null) : null;
         const snapId = this.store.insertSnapshot(session.id, {

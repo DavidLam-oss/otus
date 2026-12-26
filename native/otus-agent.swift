@@ -595,6 +595,14 @@ nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, qu
 nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: nil) { _ in
     emitJSON(["v": 1, "type": "event", "event": "screens_wake", "timestamp": Int(Date().timeIntervalSince1970 * 1000)])
 }
+NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: nil) { _ in
+    visualQueue.async {
+        prevThumb = nil
+        prevHist = nil
+        prevDisplayID = 0
+    }
+    emitJSON(["v": 1, "type": "event", "event": "displays_changed", "timestamp": Int(Date().timeIntervalSince1970 * 1000)])
+}
 
 emitJSON([
     "v": 1, "type": "ready",
