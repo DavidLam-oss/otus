@@ -160,8 +160,17 @@ cat > "$AGENT_APP/Contents/Info.plist" << 'PLIST'
 </dict>
 </plist>
 PLIST
+# 优先使用环境变量指定的证书；未指定时自动探测本机 "Otus Local Dev"，不存在则回退 ad-hoc (-)
+if [[ -n "${OTUS_CODESIGN_IDENTITY:-}" ]]; then
+  CODESIGN_ID="$OTUS_CODESIGN_IDENTITY"
+elif security find-identity -v -p codesigning 2>/dev/null | grep -q '"Otus Local Dev"'; then
+  CODESIGN_ID="Otus Local Dev"
+else
+  CODESIGN_ID="-"
+fi
+echo " Code Signing: $CODESIGN_ID"
 xattr -cr "$AGENT_APP" 2>/dev/null || true
-codesign --force --deep -s "${OTUS_CODESIGN_IDENTITY:--}" "$AGENT_APP" 2>/dev/null || true
+codesign --force --deep -s "$CODESIGN_ID" "$AGENT_APP" 2>/dev/null || true
 
 # 其余裸二进制同样需要清 provenance + adhoc 重签名，否则部分文件上会偶发
 # "load code signature error 2" 直接被系统杀掉。
@@ -187,9 +196,9 @@ chmod +x "$MACOS_DIR/Otus"
 chmod +x "$APP_DIR/bin/otus"
 chmod +x "$APP_DIR/bin/"*
 
-# 6. Ad-hoc 代码签名 (保证在 Apple Silicon 芯片与无证书 Mac 上合法加载)
-echo "[5/5] Applying ad-hoc code signature..."
-codesign --force --deep -s - "$APP_BUNDLE" 2>/dev/null || true
+# 6. 代码签名 (使用与 OtusAgent.app 一致的固定身份，避免 --deep 覆盖回 ad-hoc)
+echo "[5/5] Applying code signature ($CODESIGN_ID)..."
+codesign --force --deep -s "$CODESIGN_ID" "$APP_BUNDLE" 2>/dev/null || true
 
 echo "========================================="
 echo " Otus.app successfully created!"
