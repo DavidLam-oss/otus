@@ -58,6 +58,33 @@ export interface ActivitySession {
   updatedAt: number;
 }
 
+export interface WindowBounds {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  display?: number;
+}
+
+export interface SensitiveBox {
+  kind: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface MemoryNote {
+  id: string;
+  sessionId: string;
+  dateKey: string;
+  project: string | null;
+  kind: "candidate" | "decision" | "pitfall" | "manual";
+  content: string;
+  evidence: string | null;
+  createdAt: number;
+}
+
 export interface ActivitySnapshot {
   id: string;
   sessionId: string;
@@ -73,6 +100,10 @@ export interface ActivitySnapshot {
   histogram: string | null;
   diffPct: number | null;
   storageTier: string;
+  isKeyframe: boolean;
+  pinned: boolean;
+  windowBounds: WindowBounds | null;
+  sensitiveBoxes: SensitiveBox[] | null;
   createdAt: number;
 }
 
@@ -235,11 +266,51 @@ export class ActivityStore {
           UNIQUE(kind, date_key)
       );
       CREATE INDEX IF NOT EXISTS idx_activity_summaries_date ON activity_summaries(kind, date_key);
+      CREATE TABLE IF NOT EXISTS memory_notes (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          date_key TEXT NOT NULL,
+          project TEXT,
+          kind TEXT NOT NULL DEFAULT 'candidate',
+          content TEXT NOT NULL,
+          evidence TEXT,
+          created_at INTEGER NOT NULL,
+          FOREIGN KEY (session_id) REFERENCES activity_sessions(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_memory_notes_date ON memory_notes(date_key DESC);
+      CREATE INDEX IF NOT EXISTS idx_memory_notes_project ON memory_notes(project);
+      CREATE INDEX IF NOT EXISTS idx_memory_notes_session ON memory_notes(session_id);
     `);
 
     // 幂等增量迁移：老库的 activity_sessions 没有 signals 列，CREATE TABLE IF NOT EXISTS
     // 不会给它补列。这里显式补，保证老库升级后也能用新字段。
     this.ensureColumn("activity_sessions", "signals", "signals TEXT NOT NULL DEFAULT '{}'");
+
+    // Phase 0 视觉资产轨增量列（storage_tier 值域扩展：'hot' | 'warm' | 'cold' | 'purged'）
+    this.ensureColumn("activity_snapshots", "is_keyframe", "is_keyframe INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("activity_snapshots", "pinned", "pinned INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("activity_snapshots", "window_bounds", "window_bounds TEXT");
+    this.ensureColumn("activity_snapshots", "sensitive_boxes", "sensitive_boxes TEXT");
+
+    // Phase 1 全文检索虚拟表（原生 SQLite FTS5 trigram，0 外部依赖支持中英文子串召回）
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+            entity_type UNINDEXED,
+            entity_id   UNINDEXED,
+            session_id  UNINDEXED,
+            snapshot_id UNINDEXED,
+            timestamp   UNINDEXED,
+            app_name,
+            project,
+            title,
+            body,
+            tokenize = 'trigram'
+        );
+      `);
+    } catch (e) {
+      console.warn("[ActivityStore] 初始化 memory_fts 失败：", String((e as any)?.message || e));
+    }
   }
 
   /**
@@ -722,9 +793,44 @@ export class ActivityStore {
       now,
       id
     );
+
+    if (analysis.status === "analyzed") {
+      const sess = this.getSession(id);
+      if (sess) {
+        const body = [
+          analysis.description || "",
+          ...(analysis.topics || []),
+          ...(analysis.highlights || [])
+        ].filter(Boolean).join(" ");
+        this.upsertFtsEntry({
+          entityType: "session",
+          entityId: id,
+          sessionId: id,
+          snapshotId: "",
+          timestamp: sess.startedAt,
+          appName: (sess.appNames || []).join(" "),
+          project: analysis.project ?? "",
+          title: analysis.title ?? "",
+          body
+        });
+      }
+    }
   }
 
   // Events
+  public hasGitCommitEvent(repoPath: string, hash: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found FROM activity_events
+         WHERE kind = 'git_commit'
+           AND json_extract(data, '$.repoPath') = ?
+           AND json_extract(data, '$.hash') = ?
+         LIMIT 1`
+      )
+      .get(repoPath, hash) as any;
+    return !!row;
+  }
+
   public insertEvent(sessionId: string, event: { timestamp: number; kind: string; appName?: string | null; data?: Record<string, any> }): void {
     const id = `ev_${crypto.randomUUID()}`;
     const now = Date.now();
@@ -743,6 +849,45 @@ export class ActivityStore {
         SET event_count = event_count + 1, app_names = ?, updated_at = ?
         WHERE id = ?
       `).run(JSON.stringify([...apps]), now, sessionId);
+    }
+
+    // 同步 FTS5 索引（高信号事件：browser_visit / window_title / git_commit）
+    if (event.kind === "browser_visit" && event.data?.url) {
+      this.upsertFtsEntry({
+        entityType: "browser",
+        entityId: id,
+        sessionId,
+        snapshotId: "",
+        timestamp: event.timestamp,
+        appName: event.appName ?? "",
+        project: session?.project ?? "",
+        title: String(event.data.title || ""),
+        body: String(event.data.url || "")
+      });
+    } else if (event.kind === "window_title" && event.data?.title) {
+      this.upsertFtsEntry({
+        entityType: "window",
+        entityId: id,
+        sessionId,
+        snapshotId: "",
+        timestamp: event.timestamp,
+        appName: event.appName ?? "",
+        project: session?.project ?? "",
+        title: String(event.data.title || ""),
+        body: ""
+      });
+    } else if (event.kind === "git_commit" && event.data?.subject) {
+      this.upsertFtsEntry({
+        entityType: "git_commit",
+        entityId: id,
+        sessionId,
+        snapshotId: "",
+        timestamp: event.timestamp,
+        appName: "Git",
+        project: String(event.data.repo || session?.project || ""),
+        title: `${event.data.repo || ""} ${event.data.hash || ""} ${event.data.subject}`.trim(),
+        body: String(event.data.files || "")
+      });
     }
   }
 
@@ -774,6 +919,7 @@ export class ActivityStore {
     hashHex?: string | null;
     histogram?: string | null;
     diffPct?: number | null;
+    windowBounds?: WindowBounds | null;
   }): string {
     const id = `snap_${crypto.randomUUID()}`;
     const now = Date.now();
@@ -781,13 +927,13 @@ export class ActivityStore {
       INSERT INTO activity_snapshots (
         id, session_id, timestamp, file_path, width, height, size_bytes,
         trigger, app_name, window_title, hash_hex, histogram, diff_pct,
-        storage_tier, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'hot', ?)
+        window_bounds, storage_tier, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'hot', ?)
     `).run(
       id, sessionId, snap.timestamp, snap.filePath, snap.width ?? 0, snap.height ?? 0,
       snap.sizeBytes ?? 0, snap.trigger ?? "heartbeat", snap.appName ?? null,
       snap.windowTitle ?? null, snap.hashHex ?? null, snap.histogram ?? null,
-      snap.diffPct ?? null, now
+      snap.diffPct ?? null, snap.windowBounds ? JSON.stringify(snap.windowBounds) : null, now
     );
 
     const session = this.getSession(sessionId);
@@ -814,9 +960,11 @@ export class ActivityStore {
     width: number;
     height: number;
     timestamp: number;
+    isKeyframe: boolean;
+    pinned: boolean;
   }> {
     const rows = this.db.prepare(`
-      SELECT id, file_path, size_bytes, width, height, timestamp
+      SELECT id, file_path, size_bytes, width, height, timestamp, is_keyframe, pinned
       FROM activity_snapshots
       WHERE storage_tier = ?
       ORDER BY timestamp ASC
@@ -828,12 +976,142 @@ export class ActivityStore {
       sizeBytes: r.size_bytes || 0,
       width: r.width || 0,
       height: r.height || 0,
-      timestamp: r.timestamp
+      timestamp: r.timestamp,
+      isKeyframe: r.is_keyframe === 1,
+      pinned: r.pinned === 1
     }));
   }
 
-  public setSnapshotTier(id: string, tier: "hot" | "warm" | "cold"): void {
+  public setSnapshotTier(id: string, tier: "hot" | "warm" | "cold" | "purged"): void {
     this.db.prepare(`UPDATE activity_snapshots SET storage_tier = ? WHERE id = ?`).run(tier, id);
+  }
+
+  public setSnapshotKeyframe(id: string, isKeyframe: boolean): void {
+    this.db.prepare(`UPDATE activity_snapshots SET is_keyframe = ? WHERE id = ?`).run(isKeyframe ? 1 : 0, id);
+  }
+
+  public setSnapshotPinned(id: string, pinned: boolean): boolean {
+    const res = this.db.prepare(`UPDATE activity_snapshots SET pinned = ? WHERE id = ?`).run(pinned ? 1 : 0, id);
+    return (res?.changes ?? 0) > 0;
+  }
+
+  public setSnapshotSensitiveBoxes(id: string, boxes: SensitiveBox[]): void {
+    this.db
+      .prepare(`UPDATE activity_snapshots SET sensitive_boxes = ? WHERE id = ?`)
+      .run(boxes.length > 0 ? JSON.stringify(boxes) : null, id);
+  }
+
+  public setSessionKeyframesPinned(sessionId: string, pinned: boolean): number {
+    // 优先锁关键帧；若该会话没有关键帧，则锁首尾两帧
+    const keyRes = this.db
+      .prepare(`UPDATE activity_snapshots SET pinned = ? WHERE session_id = ? AND is_keyframe = 1 AND storage_tier != 'purged'`)
+      .run(pinned ? 1 : 0, sessionId);
+    if ((keyRes?.changes ?? 0) > 0) return keyRes.changes;
+    const rows = this.db
+      .prepare(`SELECT id FROM activity_snapshots WHERE session_id = ? AND storage_tier != 'purged' ORDER BY timestamp ASC`)
+      .all(sessionId) as Array<{ id: string }>;
+    if (rows.length === 0) return 0;
+    const targets = rows.length === 1 ? [rows[0].id] : [rows[0].id, rows[rows.length - 1].id];
+    const stmt = this.db.prepare(`UPDATE activity_snapshots SET pinned = ? WHERE id = ?`);
+    for (const id of targets) stmt.run(pinned ? 1 : 0, id);
+    return targets.length;
+  }
+
+  /**
+   * Soft-Purge：仅标记快照文件已清理、清空 file_path/size_bytes 并更新会话 total_bytes，
+   * 绝不 DELETE activity_snapshots 行！
+   * 这样关联的 OCR 文本与快照时间戳、窗口标题、app_name 元数据永久完整保留，
+   * 并彻底拆除 ON DELETE CASCADE 级联删光 OCR 历史的定时炸弹。
+   */
+  public purgeSnapshotFile(id: string): void {
+    const row = this.db.prepare(`SELECT size_bytes, session_id FROM activity_snapshots WHERE id = ?`).get(id) as any;
+    this.db.prepare(`
+      UPDATE activity_snapshots
+      SET storage_tier = 'purged', file_path = '', size_bytes = 0
+      WHERE id = ?
+    `).run(id);
+    if (row && (row.size_bytes || 0) > 0) {
+      this.db.prepare(`
+        UPDATE activity_sessions
+        SET total_bytes = MAX(0, total_bytes - ?)
+        WHERE id = ?
+      `).run(row.size_bytes || 0, row.session_id);
+    }
+  }
+
+  public listSnapshotsForSession(sessionId: string, limit: number = 200): ActivitySnapshot[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM activity_snapshots WHERE session_id = ? ORDER BY timestamp ASC LIMIT ?
+    `).all(sessionId, limit) as any[];
+    return rows.map((r) => this.mapSnapshotRow(r));
+  }
+
+  public replaceMemoryNotesForSession(
+    sessionId: string,
+    dateKey: string,
+    project: string | null,
+    notes: Array<{ kind: "candidate" | "decision" | "pitfall" | "manual"; content: string; evidence?: string | null }>
+  ): number {
+    this.db.prepare(`DELETE FROM memory_notes WHERE session_id = ? AND kind != 'manual'`).run(sessionId);
+    const cleaned = notes
+      .map((n) => ({
+        kind: n.kind,
+        content: String(n.content || "").trim(),
+        evidence: n.evidence ? String(n.evidence).trim() : null
+      }))
+      .filter((n) => n.content.length > 0);
+    if (cleaned.length === 0) return 0;
+
+    const now = Date.now();
+    const stmt = this.db.prepare(`
+      INSERT INTO memory_notes (id, session_id, date_key, project, kind, content, evidence, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const seen = new Set<string>();
+    let inserted = 0;
+    for (const n of cleaned) {
+      const dedupKey = `${n.kind}:${n.content}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      const id = `mem_${crypto.randomUUID()}`;
+      stmt.run(id, sessionId, dateKey, project, n.kind, n.content, n.evidence, now);
+      this.upsertFtsEntry({
+        entityType: "memory_note",
+        entityId: id,
+        sessionId,
+        snapshotId: "",
+        timestamp: now,
+        appName: "",
+        project: project ?? "",
+        title: n.kind,
+        body: [n.content, n.evidence || ""].filter(Boolean).join(" ")
+      });
+      inserted++;
+    }
+    return inserted;
+  }
+
+  public listMemoryNotes(opts: { sessionId?: string; dateKey?: string; project?: string; limit?: number } = {}): MemoryNote[] {
+    const clauses: string[] = [];
+    const params: any[] = [];
+    if (opts.sessionId) { clauses.push("session_id = ?"); params.push(opts.sessionId); }
+    if (opts.dateKey) { clauses.push("date_key = ?"); params.push(opts.dateKey); }
+    if (opts.project) { clauses.push("project = ?"); params.push(opts.project); }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    params.push(Math.min(Math.max(opts.limit ?? 200, 1), 2000));
+    const rows = this.db.prepare(`
+      SELECT * FROM memory_notes ${where} ORDER BY created_at DESC LIMIT ?
+    `).all(...params) as any[];
+    return rows.map((r) => ({
+      id: r.id,
+      sessionId: r.session_id,
+      dateKey: r.date_key,
+      project: r.project,
+      kind: r.kind,
+      content: r.content,
+      evidence: r.evidence,
+      createdAt: r.created_at
+    }));
   }
 
   /** 重压缩后回写：体积、像素尺寸、文件路径（png→jpg 时会变）与新的 tier */
@@ -872,9 +1150,11 @@ export class ActivityStore {
     }
   }
 
-  /** 全部快照文件的账面总占用（用于容量水位线判断） */
+  /** 全部未清理快照文件的账面总占用（用于容量水位线判断） */
   public totalStorageBytes(): number {
-    const row = this.db.prepare(`SELECT COALESCE(SUM(size_bytes), 0) AS total FROM activity_snapshots`).get() as any;
+    const row = this.db
+      .prepare(`SELECT COALESCE(SUM(size_bytes), 0) AS total FROM activity_snapshots WHERE storage_tier != 'purged'`)
+      .get() as any;
     return row?.total || 0;
   }
 
@@ -887,7 +1167,383 @@ export class ActivityStore {
       INSERT INTO activity_ocr_frames (id, snapshot_id, session_id, text, char_count, token_count, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(id, snapshotId, sessionId, text, charCount, tokenCount, now);
+
+    const snap = this.db
+      .prepare(`SELECT timestamp, app_name, window_title FROM activity_snapshots WHERE id = ?`)
+      .get(snapshotId) as any;
+    this.upsertFtsEntry({
+      entityType: "ocr",
+      entityId: id,
+      sessionId,
+      snapshotId,
+      timestamp: snap?.timestamp ?? now,
+      appName: snap?.app_name ?? "",
+      project: "",
+      title: snap?.window_title ?? "",
+      body: text
+    });
     return id;
+  }
+
+  /**
+   * 写入或覆盖 memory_fts 中的一条记录。
+   * FTS 索引故障绝不允许阻断主采集流程，失败仅告警并可通过 `otus reindex` 补齐。
+   */
+  public upsertFtsEntry(entry: {
+    entityType: "session" | "ocr" | "browser" | "memory_note" | "window" | "git_commit";
+    entityId: string;
+    sessionId: string;
+    snapshotId: string;
+    timestamp: number;
+    appName: string;
+    project: string;
+    title: string;
+    body: string;
+  }): void {
+    try {
+      this.db.prepare(`DELETE FROM memory_fts WHERE entity_type = ? AND entity_id = ?`).run(entry.entityType, entry.entityId);
+      this.db.prepare(`
+        INSERT INTO memory_fts (
+          entity_type, entity_id, session_id, snapshot_id, timestamp,
+          app_name, project, title, body
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        entry.entityType,
+        entry.entityId,
+        entry.sessionId,
+        entry.snapshotId,
+        entry.timestamp,
+        entry.appName,
+        entry.project,
+        entry.title,
+        entry.body
+      );
+    } catch (e) {
+      console.warn("[ActivityStore] upsertFtsEntry 失败：", String((e as any)?.message || e));
+    }
+  }
+
+  /** 幂等全量重建 memory_fts 索引（用于历史数据回填 / 故障恢复）。 */
+  public rebuildFtsIndex(): { indexed: number; durationMs: number } {
+    const t0 = Date.now();
+    this.db.exec("BEGIN IMMEDIATE;");
+    let indexed = 0;
+    try {
+      this.db.exec("DELETE FROM memory_fts;");
+      const insert = this.db.prepare(`
+        INSERT INTO memory_fts (
+          entity_type, entity_id, session_id, snapshot_id, timestamp,
+          app_name, project, title, body
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      // 1. 已分析会话
+      const sessions = this.db.prepare(`
+        SELECT id, started_at, app_names, project, analysis_title, analysis_description, topics, highlights
+        FROM activity_sessions WHERE analysis_status = 'analyzed'
+      `).all() as any[];
+      for (const s of sessions) {
+        const apps = safeJsonParse<string[]>(s.app_names, []).join(" ");
+        const topics = safeJsonParse<string[]>(s.topics, []);
+        const highlights = safeJsonParse<string[]>(s.highlights, []);
+        const body = [s.analysis_description || "", ...topics, ...highlights].filter(Boolean).join(" ");
+        insert.run("session", s.id, s.id, "", s.started_at, apps, s.project || "", s.analysis_title || "", body);
+        indexed++;
+      }
+
+      // 2. OCR 帧
+      const ocrs = this.db.prepare(`
+        SELECT o.id, o.snapshot_id, o.session_id, o.text, o.created_at,
+               sn.timestamp AS snap_ts, sn.app_name, sn.window_title, s.project
+        FROM activity_ocr_frames o
+        LEFT JOIN activity_snapshots sn ON sn.id = o.snapshot_id
+        LEFT JOIN activity_sessions s ON s.id = o.session_id
+      `).all() as any[];
+      for (const o of ocrs) {
+        insert.run(
+          "ocr", o.id, o.session_id, o.snapshot_id || "",
+          o.snap_ts ?? o.created_at, o.app_name || "", o.project || "",
+          o.window_title || "", o.text || ""
+        );
+        indexed++;
+      }
+
+      // 3. 高信号事件（browser_visit / window_title / git_commit）
+      const events = this.db.prepare(`
+        SELECT id, session_id, timestamp, kind, app_name, data
+        FROM activity_events WHERE kind IN ('browser_visit', 'window_title', 'git_commit')
+      `).all() as any[];
+      for (const ev of events) {
+        const d = safeJsonParse<any>(ev.data, {});
+        if (ev.kind === "browser_visit" && d.url) {
+          insert.run("browser", ev.id, ev.session_id, "", ev.timestamp, ev.app_name || "", "", d.title || "", d.url);
+          indexed++;
+        } else if (ev.kind === "window_title" && d.title) {
+          insert.run("window", ev.id, ev.session_id, "", ev.timestamp, ev.app_name || "", "", d.title, "");
+          indexed++;
+        } else if (ev.kind === "git_commit" && d.subject) {
+          insert.run(
+            "git_commit", ev.id, ev.session_id, "", ev.timestamp, "Git",
+            String(d.repo || ""), `${d.repo || ""} ${d.hash || ""} ${d.subject}`.trim(),
+            String(d.files || "")
+          );
+          indexed++;
+        }
+      }
+
+      // 4. 长期记忆笔记
+      const notes = this.db.prepare(`SELECT * FROM memory_notes`).all() as any[];
+      for (const n of notes) {
+        insert.run(
+          "memory_note", n.id, n.session_id, "", n.created_at, "",
+          n.project || "", n.kind || "candidate",
+          [n.content || "", n.evidence || ""].filter(Boolean).join(" ")
+        );
+        indexed++;
+      }
+
+      this.db.exec("COMMIT;");
+      return { indexed, durationMs: Date.now() - t0 };
+    } catch (err) {
+      try { this.db.exec("ROLLBACK;"); } catch {}
+      throw err;
+    }
+  }
+
+  /**
+   * 混合全文检索：
+   *   - 查询词 >= 3 字符：走 SQLite FTS5 trigram + BM25 权重排序；
+   *   - 查询词 1–2 字符（trigram 无法 MATCH）：无缝退化到 LIKE 子串检索；
+   * 结果按 session_id 折叠聚合，并附带对应全屏截图路径。
+   */
+  public searchMemory(opts: {
+    query: string;
+    since?: number;
+    until?: number;
+    app?: string;
+    project?: string;
+    limit?: number;
+  }): Array<{
+    sessionId: string;
+    startedAt: number;
+    title: string;
+    project: string | null;
+    appNames: string[];
+    matchedTypes: string[];
+    snippet: string;
+    snapshotId: string | null;
+    snapshotPath: string | null;
+    urls: string[];
+    score: number;
+  }> {
+    const q = opts.query.trim();
+    if (!q) return [];
+    const limit = Math.min(Math.max(opts.limit ?? 20, 1), 100);
+    const fetchLimit = Math.min(limit * 8, 400);
+
+    let hits: Array<{
+      entity_type: string;
+      session_id: string;
+      snapshot_id: string;
+      timestamp: number;
+      app_name: string;
+      project: string;
+      title: string;
+      body: string;
+      score: number;
+    }> = [];
+
+    const extraClauses: string[] = [];
+    const extraParams: any[] = [];
+    if (opts.since !== undefined) { extraClauses.push("timestamp >= ?"); extraParams.push(opts.since); }
+    if (opts.until !== undefined) { extraClauses.push("timestamp < ?"); extraParams.push(opts.until); }
+    if (opts.app) { extraClauses.push("LOWER(app_name) LIKE ?"); extraParams.push(`%${opts.app.toLowerCase()}%`); }
+    if (opts.project) { extraClauses.push("LOWER(project) LIKE ?"); extraParams.push(`%${opts.project.toLowerCase()}%`); }
+    const extraSql = extraClauses.length ? `AND ${extraClauses.join(" AND ")}` : "";
+
+    if (q.length >= 3) {
+      // 安全转义为 FTS5 短语字面量，避免 `-` / `/` / `:` 触发语法错误
+      const ftsPhrase = `"${q.replace(/"/g, '""')}"`;
+      try {
+        hits = this.db.prepare(`
+          SELECT entity_type, session_id, snapshot_id, timestamp, app_name, project, title, body,
+                 -bm25(memory_fts, 0,0,0,0,0, 1.0, 2.0, 3.0, 1.0) AS score
+          FROM memory_fts
+          WHERE memory_fts MATCH ? ${extraSql}
+          ORDER BY score DESC, timestamp DESC
+          LIMIT ?
+        `).all(ftsPhrase, ...extraParams, fetchLimit) as any[];
+      } catch {
+        hits = [];
+      }
+    }
+
+    // 1–2 字短词或 FTS 无结果时回退 LIKE 子串匹配（转义 % / _ / \）
+    if (hits.length === 0) {
+      const escaped = q.replace(/[\\%_]/g, (m) => `\\${m}`);
+      const likePat = `%${escaped}%`;
+      hits = this.db.prepare(`
+        SELECT entity_type, session_id, snapshot_id, timestamp, app_name, project, title, body,
+               1.0 AS score
+        FROM memory_fts
+        WHERE (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\' OR project LIKE ? ESCAPE '\\' OR app_name LIKE ? ESCAPE '\\') ${extraSql}
+        ORDER BY timestamp DESC
+        LIMIT ?
+      `).all(likePat, likePat, likePat, likePat, ...extraParams, fetchLimit) as any[];
+    }
+
+    // 按 session_id 折叠聚合
+    const grouped = new Map<string, {
+      sessionId: string;
+      matchedTypes: Set<string>;
+      bestSnippet: string;
+      snapshotId: string | null;
+      score: number;
+      urls: Set<string>;
+    }>();
+
+    const makeSnippet = (title: string, body: string): string => {
+      const combined = [title, body].filter(Boolean).join(" — ").replace(/\s+/g, " ").trim();
+      const idx = combined.toLowerCase().indexOf(q.toLowerCase());
+      if (idx < 0) return combined.slice(0, 180);
+      const start = Math.max(0, idx - 60);
+      const end = Math.min(combined.length, idx + q.length + 100);
+      return `${start > 0 ? "…" : ""}${combined.slice(start, end)}${end < combined.length ? "…" : ""}`;
+    };
+
+    for (const h of hits) {
+      const existing = grouped.get(h.session_id) || {
+        sessionId: h.session_id,
+        matchedTypes: new Set<string>(),
+        bestSnippet: "",
+        snapshotId: null,
+        score: 0,
+        urls: new Set<string>()
+      };
+      existing.matchedTypes.add(h.entity_type);
+      if (h.entity_type === "browser" && h.body.startsWith("http")) existing.urls.add(h.body);
+      if (!existing.bestSnippet || h.score > existing.score) {
+        existing.bestSnippet = makeSnippet(h.title || "", h.body || "");
+        if (h.snapshot_id) existing.snapshotId = h.snapshot_id;
+      } else if (!existing.snapshotId && h.snapshot_id) {
+        existing.snapshotId = h.snapshot_id;
+      }
+      existing.score = Math.max(existing.score, h.score);
+      grouped.set(h.session_id, existing);
+    }
+
+    const results: Array<{
+      sessionId: string;
+      startedAt: number;
+      title: string;
+      project: string | null;
+      appNames: string[];
+      matchedTypes: string[];
+      snippet: string;
+      snapshotId: string | null;
+      snapshotPath: string | null;
+      urls: string[];
+      score: number;
+    }> = [];
+
+    for (const g of grouped.values()) {
+      const sess = this.getSession(g.sessionId);
+      if (!sess) continue;
+      let snapId = g.snapshotId;
+      let snapPath: string | null = null;
+      if (snapId) {
+        const sn = this.db.prepare(`SELECT id, file_path, storage_tier FROM activity_snapshots WHERE id = ?`).get(snapId) as any;
+        if (sn && sn.storage_tier !== "purged" && sn.file_path) snapPath = sn.file_path;
+      }
+      if (!snapPath) {
+        const fallbackSn = this.db
+          .prepare(`SELECT id, file_path FROM activity_snapshots WHERE session_id = ? AND storage_tier != 'purged' AND file_path != '' ORDER BY is_keyframe DESC, pinned DESC, timestamp ASC LIMIT 1`)
+          .get(g.sessionId) as any;
+        if (fallbackSn) {
+          snapId = fallbackSn.id;
+          snapPath = fallbackSn.file_path;
+        }
+      }
+      results.push({
+        sessionId: sess.id,
+        startedAt: sess.startedAt,
+        title: sess.analysisTitle || `(未分析 · ${sess.appNames.slice(0, 2).join("/") || "Unknown"})`,
+        project: sess.project,
+        appNames: sess.appNames,
+        matchedTypes: [...g.matchedTypes],
+        snippet: g.bestSnippet,
+        snapshotId: snapId,
+        snapshotPath: snapPath,
+        urls: [...g.urls].slice(0, 5),
+        score: Math.round(g.score * 100) / 100
+      });
+    }
+
+    return results.sort((a, b) => b.score - a.score || b.startedAt - a.startedAt).slice(0, limit);
+  }
+
+  /** 获取单个会话的完整一手证据链（供 `otus show` / Dossier / MCP 共用）。 */
+  public getSessionEvidence(sessionId: string): {
+    session: ActivitySession;
+    browserVisits: Array<{ timestamp: number; url: string; title: string; appName: string | null }>;
+    windowTitles: Array<{ timestamp: number; title: string; source: string; appName: string | null }>;
+    ocrFrames: ActivityOcrFrame[];
+    memoryNotes: MemoryNote[];
+    snapshots: ActivitySnapshot[];
+  } | null {
+    const session = this.getSession(sessionId);
+    if (!session) return null;
+    // 对高信号事件直接 SQL 按 kind 过滤，避免长会话 >1000 混合事件截断丢掉尾部访问/标题
+    const eventRows = this.db.prepare(`
+      SELECT timestamp, kind, app_name, data
+      FROM activity_events
+      WHERE session_id = ? AND kind IN ('browser_visit', 'window_title')
+      ORDER BY timestamp ASC
+    `).all(sessionId) as any[];
+    const browserVisits: Array<{ timestamp: number; url: string; title: string; appName: string | null }> = [];
+    const windowTitles: Array<{ timestamp: number; title: string; source: string; appName: string | null }> = [];
+    for (const r of eventRows) {
+      const d = safeJsonParse<any>(r.data, {});
+      if (r.kind === "browser_visit" && d.url) {
+        browserVisits.push({ timestamp: r.timestamp, url: String(d.url), title: String(d.title || ""), appName: r.app_name });
+      } else if (r.kind === "window_title" && d.title) {
+        windowTitles.push({ timestamp: r.timestamp, title: String(d.title), source: String(d.source || "unknown"), appName: r.app_name });
+      }
+    }
+    const ocrFrames = this.listOcrForSession(sessionId, 500);
+    const memoryNotes = this.listMemoryNotes({ sessionId, limit: 200 });
+    const snapshots = this.listSnapshotsForSession(sessionId, 500);
+    return { session, browserVisits, windowTitles, ocrFrames, memoryNotes, snapshots };
+  }
+
+  /**
+   * 自动关键帧晋升（Phase 1）：
+   * 规则：① 会话首/尾稳定帧；② 画面跳变 diffPct >= 0.15；③ 关联 OCR 命中报错/测试/PR/提交关键词。
+   */
+  public promoteSessionKeyframes(sessionId: string): number {
+    const snaps = this.listSnapshotsForSession(sessionId, 500).filter((s) => s.storageTier !== "purged");
+    if (snaps.length === 0) return 0;
+
+    const toPromote = new Set<string>();
+    toPromote.add(snaps[0].id);
+    if (snaps.length > 1) toPromote.add(snaps[snaps.length - 1].id);
+    for (const sn of snaps) {
+      if ((sn.diffPct ?? 0) >= 0.15) toPromote.add(sn.id);
+    }
+
+    const highSignalRe = /\b(error|failed|exception|fatal|panic|pass(?:ed)?|git commit|pull request|merged|deploy)\b|报错|失败|已合并|修复完成|通过/i;
+    const ocrs = this.listOcrForSession(sessionId, 500);
+    for (const o of ocrs) {
+      if (highSignalRe.test(o.text)) toPromote.add(o.snapshotId);
+    }
+
+    let promoted = 0;
+    const stmt = this.db.prepare(`UPDATE activity_snapshots SET is_keyframe = 1 WHERE id = ? AND is_keyframe = 0`);
+    for (const id of toPromote) {
+      const res = stmt.run(id);
+      if ((res?.changes ?? 0) > 0) promoted++;
+    }
+    return promoted;
   }
 
   public listOcrForSession(sessionId: string, limit: number = 20): ActivityOcrFrame[] {
@@ -1027,6 +1683,30 @@ export class ActivityStore {
       isPartial: row.is_partial === 1,
       createdAt: row.created_at,
       updatedAt: row.updated_at
+    };
+  }
+
+  private mapSnapshotRow(r: any): ActivitySnapshot {
+    return {
+      id: r.id,
+      sessionId: r.session_id,
+      timestamp: r.timestamp,
+      filePath: r.file_path,
+      width: r.width || 0,
+      height: r.height || 0,
+      sizeBytes: r.size_bytes || 0,
+      trigger: r.trigger,
+      appName: r.app_name,
+      windowTitle: r.window_title,
+      hashHex: r.hash_hex,
+      histogram: r.histogram,
+      diffPct: r.diff_pct,
+      storageTier: r.storage_tier,
+      isKeyframe: r.is_keyframe === 1,
+      pinned: r.pinned === 1,
+      windowBounds: safeJsonParse<WindowBounds | null>(r.window_bounds, null),
+      sensitiveBoxes: safeJsonParse<SensitiveBox[] | null>(r.sensitive_boxes, null),
+      createdAt: r.created_at
     };
   }
 

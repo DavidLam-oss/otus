@@ -11,6 +11,8 @@ import { ActivitySummarizer } from "./summarizer.ts";
 import { ActivityRotator } from "./rotator.ts";
 import { ReportRenderer } from "./report.ts";
 import { sendDesktopNotification } from "./notifier.ts";
+import { DossierBuilder } from "./dossier.ts";
+import { startMcpServer } from "./mcp.ts";
 
 const PID_FILE = path.join(DATA_DIR, "otus.pid");
 
@@ -62,9 +64,9 @@ async function main() {
 
   const store = new ActivityStore(defaultConfig.dbPath);
 
-  // 长驻 daemon 分支退出时由操作系统回收，显式 close 反而可能打断未完成的写入。
+  // 长驻 daemon / mcp 分支退出时由操作系统回收，显式 close 反而可能打断未完成的写入。
   // 其余一次性命令走 finally 主动关库，尽早释放 WAL 与文件句柄（见 store.close 注释）。
-  const isLongRunning = command === "daemon" || command === "start";
+  const isLongRunning = command === "daemon" || command === "start" || command === "mcp";
   try {
   switch (command) {
     case "daemon":
@@ -551,6 +553,199 @@ Quick Setup Examples:
       break;
     }
 
+    case "search": {
+      const json = args.includes("--json");
+      const getFlag = (name: string): string | undefined => {
+        const idx = args.indexOf(name);
+        return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith("--") ? args[idx + 1] : undefined;
+      };
+      const flagValueSet = new Set<string>();
+      for (const f of ["--days", "--from", "--to", "--app", "--project", "--limit"]) {
+        const v = getFlag(f);
+        if (v) flagValueSet.add(v);
+      }
+      const queryParts = args.slice(1).filter((a) => !a.startsWith("--") && !flagValueSet.has(a));
+      const query = queryParts.join(" ").trim();
+      if (!query) {
+        console.error("Usage: otus search <query> [--days N] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--app X] [--project Y] [--limit N] [--json]");
+        process.exitCode = 1;
+        break;
+      }
+
+      const daysStr = getFlag("--days");
+      const fromStr = getFlag("--from");
+      const toStr = getFlag("--to");
+      let since: number | undefined;
+      let until: number | undefined;
+      if (fromStr) {
+        const dk = resolveDateKey(fromStr);
+        if (dk) {
+          const [y, m, d] = dk.split("-").map(Number);
+          since = new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
+        }
+      } else if (daysStr && Number(daysStr) > 0) {
+        since = Date.now() - Number(daysStr) * 86400_000;
+      }
+      if (toStr) {
+        const dk = resolveDateKey(toStr);
+        if (dk) {
+          const [y, m, d] = dk.split("-").map(Number);
+          until = new Date(y, m - 1, d + 1, 0, 0, 0, 0).getTime();
+        }
+      }
+
+      const results = store.searchMemory({
+        query,
+        since,
+        until,
+        app: getFlag("--app"),
+        project: getFlag("--project"),
+        limit: getFlag("--limit") ? Number(getFlag("--limit")) : 20
+      });
+
+      if (json) {
+        console.log(JSON.stringify({ query, count: results.length, results }, null, 2));
+      } else if (results.length === 0) {
+        console.log(`[Otus] 未找到包含 "${query}" 的记录（若历史数据尚未建立索引，请先运行 otus reindex）。`);
+      } else {
+        console.log(`[Otus] 命中 ${results.length} 个会话：\n`);
+        for (const r of results) {
+          const dt = new Date(r.startedAt);
+          const timeStr = `${getLocalDateKey(dt)} ${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}`;
+          console.log(`• [${timeStr}] ${r.title}${r.project ? ` (${r.project})` : ""}  [${r.matchedTypes.join(",")}]`);
+          console.log(`  ID: ${r.sessionId}  Apps: ${r.appNames.join(", ") || "-"}`);
+          console.log(`  片段: ${r.snippet}`);
+          if (r.urls.length) console.log(`  URL: ${r.urls[0]}`);
+          if (r.snapshotPath) console.log(`  截图: ${r.snapshotPath} (${r.snapshotId})`);
+          console.log("");
+        }
+      }
+      break;
+    }
+
+    case "show": {
+      const json = args.includes("--json");
+      const sessionId = args.slice(1).find((a) => !a.startsWith("--"));
+      if (!sessionId) {
+        console.error("Usage: otus show <sessionId> [--json]");
+        process.exitCode = 1;
+        break;
+      }
+      const ev = store.getSessionEvidence(sessionId);
+      if (!ev) {
+        console.error(`[Otus] 未找到会话: ${sessionId}`);
+        process.exitCode = 1;
+        break;
+      }
+      if (json) {
+        console.log(JSON.stringify(ev, null, 2));
+      } else {
+        const s = ev.session;
+        const dt = new Date(s.startedAt);
+        const durMin = s.durationMs ? Math.round(s.durationMs / 60000) : Math.round((Date.now() - s.startedAt) / 60000);
+        console.log(`=========================================`);
+        console.log(` ${s.analysisTitle || s.id}`);
+        console.log(` 时间: ${getLocalDateKey(dt)} ${dt.toTimeString().slice(0, 8)} · ${durMin}m · 状态: ${s.analysisStatus}`);
+        console.log(` 应用: ${s.appNames.join(", ") || "-"} · 项目: ${s.project || "-"}`);
+        if (s.analysisDescription) console.log(` 摘要: ${s.analysisDescription}`);
+        console.log(`=========================================`);
+        if (ev.memoryNotes.length) {
+          console.log(`\n[记忆与决策 (${ev.memoryNotes.length})]`);
+          for (const n of ev.memoryNotes) console.log(`  - (${n.kind}) ${n.content}`);
+        }
+        if (ev.browserVisits.length) {
+          console.log(`\n[浏览器访问 (${ev.browserVisits.length})]`);
+          for (const b of ev.browserVisits.slice(0, 20)) console.log(`  - ${b.title || b.url} → ${b.url}`);
+        }
+        if (ev.windowTitles.length) {
+          const uniqTitles = [...new Set(ev.windowTitles.map((w) => w.title))];
+          console.log(`\n[窗口标题 (${uniqTitles.length})]`);
+          for (const t of uniqTitles.slice(0, 15)) console.log(`  - ${t}`);
+        }
+        const liveSnaps = ev.snapshots.filter((sn) => sn.storageTier !== "purged" && sn.filePath);
+        console.log(`\n[全屏截图 (${liveSnaps.length}/${ev.snapshots.length} 可用)]`);
+        for (const sn of liveSnaps.slice(0, 15)) {
+          const tags = [sn.storageTier, sn.isKeyframe ? "keyframe" : "", sn.pinned ? "pinned" : ""].filter(Boolean).join(",");
+          console.log(`  - ${sn.id} [${tags}] ${sn.filePath}`);
+        }
+        console.log(`\n[OCR 帧 (${ev.ocrFrames.length})]`);
+        for (const o of ev.ocrFrames.slice(0, 5)) {
+          console.log(`  --- ${o.snapshotId} (${o.charCount} chars) ---\n  ${o.text.replace(/\s+/g, " ").slice(0, 220)}`);
+        }
+      }
+      break;
+    }
+
+    case "pin": {
+      const targetId = args.slice(1).find((a) => !a.startsWith("--"));
+      const unpin = args.includes("--unpin");
+      if (!targetId) {
+        console.error("Usage: otus pin <snapshotId|sessionId> [--unpin]");
+        process.exitCode = 1;
+        break;
+      }
+      if (targetId.startsWith("sess_")) {
+        const count = store.setSessionKeyframesPinned(targetId, !unpin);
+        console.log(`[Otus] 已${unpin ? "取消锁定" : "锁定"}会话 ${targetId} 的 ${count} 张截图（永久免降质免清理）。`);
+      } else {
+        const ok = store.setSnapshotPinned(targetId, !unpin);
+        if (ok) console.log(`[Otus] 已${unpin ? "取消锁定" : "锁定"}快照 ${targetId}。`);
+        else {
+          console.error(`[Otus] 未找到快照: ${targetId}`);
+          process.exitCode = 1;
+        }
+      }
+      break;
+    }
+
+    case "reindex": {
+      console.log("[Otus] 正在重建 memory_fts (trigram) 全文索引...");
+      const res = store.rebuildFtsIndex();
+      console.log(`[Otus] 重建完成：共索引 ${res.indexed} 条记录，耗时 ${res.durationMs}ms。`);
+      break;
+    }
+
+    case "dossier": {
+      const json = args.includes("--json");
+      const exportImages = args.includes("--export-imgs");
+      const cropWindow = args.includes("--crop-window");
+      const getFlag = (name: string): string | undefined => {
+        const idx = args.indexOf(name);
+        return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith("--") ? args[idx + 1] : undefined;
+      };
+      const flagValueSet = new Set<string>();
+      for (const f of ["--topic", "--project", "--days", "--max-imgs", "--out"]) {
+        const v = getFlag(f);
+        if (v) flagValueSet.add(v);
+      }
+      const dateArg = args.slice(1).find((a) => !a.startsWith("--") && !flagValueSet.has(a));
+      const builder = new DossierBuilder(store, defaultConfig);
+      const res = builder.build({
+        dateKey: dateArg ? resolveDateKey(dateArg) : undefined,
+        topic: getFlag("--topic"),
+        project: getFlag("--project"),
+        days: getFlag("--days") ? Number(getFlag("--days")) : undefined,
+        maxImages: getFlag("--max-imgs") ? Number(getFlag("--max-imgs")) : undefined,
+        outDir: getFlag("--out"),
+        exportImages,
+        cropWindow
+      });
+      if (json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(`[Otus] 图文素材包已生成: ${res.outputDir}`);
+        console.log(`  Markdown: ${res.markdownPath}`);
+        console.log(`  JSON:     ${res.jsonPath}`);
+        console.log(`  概览:     ${res.sessionCount} 个会话 · ${res.totalMinutes} 分钟 · ${res.images.length} 张精选全屏图`);
+      }
+      break;
+    }
+
+    case "mcp": {
+      startMcpServer(store, defaultConfig);
+      break;
+    }
+
     case "test-capture": {
       console.log("[Otus] Testing capture and Vision OCR on active screen...");
       const recorder = new ActivityRecorderService(store, defaultConfig);
@@ -587,6 +782,12 @@ Commands:
   analyze [dateKey]   Force re-analysis of all sessions in one day
   recompute-signals [days]
                       Backfill session signals (default: last 7 days)
+  search <query>      Full-text recall via SQLite FTS5 trigram (--days/--project/--app/--json)
+  show <sessionId>    Inspect full evidence chain & screenshots for one session
+  pin <id> [--unpin]  Lock snapshot or session keyframes from rotation/purge
+  reindex             Rebuild FTS5 trigram search index from existing records
+  dossier [dateKey]   Build writing dossier (--topic/--project/--days/--export-imgs/--crop-window)
+  mcp                 Start read-only local MCP server over stdio (JSON-RPC 2.0)
   test-capture        Take an immediate snapshot & test native Vision OCR
       `);
       break;

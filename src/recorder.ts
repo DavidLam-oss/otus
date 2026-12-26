@@ -1,4 +1,4 @@
-import { spawn, execSync, ChildProcess } from "node:child_process";
+import { spawn, execSync, execFileSync, ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -7,6 +7,7 @@ import type { ActivitySession } from "./store.ts";
 import { defaultConfig, getLocalDateKey } from "./config.ts";
 import type { OtusConfig } from "./config.ts";
 import { redactSensitiveText } from "./redactor.ts";
+import { OtusAgentClient } from "./agent-client.ts";
 
 interface FrontmostApp {
   bundleId: string;
@@ -114,12 +115,18 @@ export class ActivityRecorderService {
   private browserTabProc: ChildProcess | null = null;
   private inputBuffer: string = "";
   private browserBuffer: string = "";
+  private browserResolvers: Array<(v: { ok: boolean; out?: string; code?: number; error?: string }) => void> = [];
+  private browserRestartTimer: NodeJS.Timeout | null = null;
+  private browserInFlight: boolean = false;
+  // 已入库的 git commit 键（repoPath:hash），避免相邻会话重叠窗口重复插入
+  private recordedGitCommits: Set<string> = new Set();
 
   private ocrBinPath: string = "";
   private inputMonitorBinPath: string = "";
   private browserTabBinPath: string = "";
   private imgDiffBinPath: string = "";
   private windowTitleBinPath: string = "";
+  private redactImageBinPath: string = "";
   // 多屏焦点判定：无状态、按需 spawn 的短命进程（见 native/display-focus.swift）
   private displayFocusBinPath: string = "";
   // 上次探测到的屏幕数量。仅用于「从单屏切到多屏」时清空判重状态，
@@ -143,6 +150,9 @@ export class ActivityRecorderService {
   private windowTitleRestartTimer: NodeJS.Timeout | null = null;
   private windowTitleRestartFailures: number = 0;
 
+  // Phase 2b：统一原生 OtusAgent.app 客户端（仅 captureBackend === 'agent' 时启用）
+  private agentClient: OtusAgentClient | null = null;
+
   public onSessionClosed?: (session: ActivitySession) => void;
   public onWake?: () => void;
 
@@ -164,16 +174,34 @@ export class ActivityRecorderService {
     // 1. 确保 Swift 原生辅助二进制就绪
     await this.ensureSwiftBinaries();
 
-    // 2. 启动全局输入与焦点监听
-    if (this.config.enableInputMonitor) {
-      this.startInputMonitor();
+    // 2. 启动采集通道：'agent' 走统一 OtusAgent.app，'legacy' 走原有分散 helper
+    if (this.config.captureBackend === "agent") {
+      const appAgentBin = "/Applications/Otus.app/Contents/Resources/app/bin/OtusAgent.app/Contents/MacOS/OtusAgent";
+      const localAgentBin = path.join(this.config.binDir, "OtusAgent.app", "Contents", "MacOS", "OtusAgent");
+      const targetAgentBin = fs.existsSync(appAgentBin) ? appAgentBin : localAgentBin;
+      const client = new OtusAgentClient(targetAgentBin);
+      client.onReady = (info) => {
+        console.log(`[ActivityRecorder] OtusAgent ready (screen=${info.screenAccess}, ax=${info.axTrusted}, heic=${info.heicSupported})`);
+      };
+      client.onEvent = (ev) => {
+        this.handleInputLine({ ...ev, type: ev.event });
+      };
+      if (client.start()) {
+        this.agentClient = client;
+      } else {
+        console.warn(`[ActivityRecorder] 未找到 OtusAgent 二进制 (${targetAgentBin})，回退到 legacy 模式`);
+      }
     }
 
-    // 2.1 启动窗口标题辅助进程（AXTitle，按需请求，不轮询）
-    this.startWindowTitleHelper();
-
-    // 3. 启动常驻浏览器 AppleScript 通道
-    this.startBrowserTabRunner();
+    if (!this.agentClient) {
+      if (this.config.enableInputMonitor) {
+        this.startInputMonitor();
+      }
+      // 2.1 启动窗口标题辅助进程（AXTitle，按需请求，不轮询）
+      this.startWindowTitleHelper();
+      // 3. 启动常驻浏览器 AppleScript 通道
+      this.startBrowserTabRunner();
+    }
 
     // 4. 定时心跳 (30s)
     this.heartbeatTimer = setInterval(() => {
@@ -240,11 +268,22 @@ export class ActivityRecorderService {
       this.inputMonitorProc.kill("SIGTERM");
       this.inputMonitorProc = null;
     }
+    if (this.browserRestartTimer) {
+      clearTimeout(this.browserRestartTimer);
+      this.browserRestartTimer = null;
+    }
     if (this.browserTabProc) {
       this.browserTabProc.kill("SIGTERM");
       this.browserTabProc = null;
     }
+    const pendingBrowser = this.browserResolvers;
+    this.browserResolvers = [];
+    for (const r of pendingBrowser) r({ ok: false, error: "stopped" });
     this.stopWindowTitleHelper();
+    if (this.agentClient) {
+      this.agentClient.stop();
+      this.agentClient = null;
+    }
 
     this.closeCurrentSession("shutdown");
   }
@@ -320,6 +359,10 @@ export class ActivityRecorderService {
     try {
       this.store.closeSession(sess.id);
       const updated = this.store.getSession(sess.id) ?? sess;
+      // 确定性工程信号：会话闭合时按 mtime 增量检测本地仓库新增 Git Commit（零常驻轮询开销）
+      try {
+        this.collectGitCommitsForSession(updated);
+      } catch {}
       console.log(
         `[ActivityRecorder] Session closed (${reason}): ${updated.id} duration=${Math.round((updated.durationMs || 0) / 1000)}s events=${updated.eventCount} snapshots=${updated.snapshotCount}`
       );
@@ -343,6 +386,7 @@ export class ActivityRecorderService {
     this.browserTabBinPath = path.join(this.config.binDir, "otus-browser-tab");
     this.imgDiffBinPath = path.join(this.config.binDir, "otus-diff");
     this.displayFocusBinPath = path.join(this.config.binDir, "otus-display-focus");
+    this.redactImageBinPath = path.join(this.config.binDir, "otus-redact-image");
     // 窗口标题二进制：必须放在一个最小 .app bundle 内部。
     // 原因（macOS 实测）：裸的 adhoc 命令行二进制，即使被用户手动加入「辅助功能」，
     // 也常因 Gatekeeper / TCC 的 bundle 身份识别不稳定而拿不到 AX 权限，甚至被
@@ -375,6 +419,10 @@ export class ActivityRecorderService {
     compile("browser-tab.swift", this.browserTabBinPath);
     compile("img-diff.swift", this.imgDiffBinPath);
     compile("display-focus.swift", this.displayFocusBinPath);
+    // otus-redact-image 仅在缺失时编译，避免运行期反复重编重签扰动 TCC
+    if (!fs.existsSync(this.redactImageBinPath) && fs.existsSync(path.join(nativeDir, "redact-image.swift"))) {
+      compile("redact-image.swift", this.redactImageBinPath);
+    }
 
     // 构建 window-title 的 .app bundle：先 compile 到 app 内 MacOS 路径，再补 Info.plist 并签名整个 bundle。
     const wtSrc = path.join(nativeDir, "window-title.swift");
@@ -670,6 +718,7 @@ export class ActivityRecorderService {
       this.screenLocked = false;
       this.prevHashHex = null;
       this.prevSnapshotPath = null;
+      this.agentClient?.resetDedup().catch(() => {});
       const s = this.ensureSession(type);
       this.store.insertEvent(s.id, { timestamp: ts, kind: type, appName: this.frontmost.appName });
       try {
@@ -726,12 +775,25 @@ export class ActivityRecorderService {
       this.scheduleTypingPauseCapture();
     } else if (type === "app_focus") {
       this.prevHashHex = null;
+      this.agentClient?.resetDedup().catch(() => {});
       this.store.insertEvent(session.id, {
         timestamp: ts,
         kind: "app_focus",
         appName: this.frontmost.appName,
         data: { bundleId: this.frontmost.bundleId, via: isPollFocus ? "poll" : "event" }
       });
+      // 若 OtusAgent 上报了 AXDocument（已通过 screenLocked 与敏感应用守卫），脱敏后记录 file_context
+      if (ev.documentPath) {
+        this.store.insertEvent(session.id, {
+          timestamp: ts,
+          kind: "file_context",
+          appName: this.frontmost.appName,
+          data: {
+            documentPath: redactSensitiveText(String(ev.documentPath)).redacted,
+            windowTitle: ev.windowTitle ? redactSensitiveText(String(ev.windowTitle)).redacted : null
+          }
+        });
+      }
       // 轮询焦点不是真实输入，不触发抓拍；真实切换才抓拍
       if (!isPollFocus) this.scheduleCapture("app_focus");
     }
@@ -840,6 +902,84 @@ export class ActivityRecorderService {
     const dateDir = path.join(this.config.snapshotsDir, dateKey);
     fs.mkdirSync(dateDir, { recursive: true });
 
+    const isHeartbeat = trigger === "heartbeat";
+    // Phase 2b：agent 后端走 ScreenCaptureKit 零拷贝 + 内存 8×5 判重 + 硬件 HEIC + 内存 OCR
+    if (this.agentClient && this.agentClient.isRunning()) {
+      const ext = this.config.snapshotFormat === "heic" ? "heic" : "jpg";
+      const outPath = path.join(dateDir, `${Date.now()}_${trigger}.${ext}`);
+      const frontmostSnap = { bundleId: this.frontmost.bundleId, appName: this.frontmost.appName };
+      const ocrEveryN = Math.max(1, this.config.ocrEveryN || 1);
+      // 仅在 saved 之后才推进 snapshotsSinceLastOcr，避免 duplicate / 失败误增绕过节流
+      const shouldRunOcr = ocrEveryN === 1 || this.snapshotsSinceLastOcr + 1 >= ocrEveryN;
+      try {
+        const res = await this.agentClient.capture({
+          trigger,
+          outPath,
+          format: this.config.snapshotFormat,
+          maxWidth: this.config.snapshotMaxWidth,
+          quality: this.config.snapshotFormat === "heic" ? 0.78 : this.config.snapshotQuality / 100,
+          runOcr: shouldRunOcr,
+          force: isHeartbeat,
+          languages: this.config.ocrLanguages,
+          bundleId: frontmostSnap.bundleId || undefined,
+          histThreshold: this.config.histogramChangeThreshold,
+          pixelThreshold: this.config.pixelDiffThreshold,
+          tiledThreshold: this.config.tiledDiffThreshold,
+          pixelTolerance: this.config.pixelTolerance
+        });
+        if (res.status === "duplicate") return;
+        if (res.status !== "saved" || !res.filePath) {
+          throw new Error(res.error || "agent_capture_failed");
+        }
+        this.snapshotsSinceLastOcr = shouldRunOcr ? 0 : this.snapshotsSinceLastOcr + 1;
+        this.lastVisualActivityAt = Date.now();
+        const safeTitle = res.windowTitle ? (redactSensitiveText(res.windowTitle).redacted || null) : null;
+        const snapId = this.store.insertSnapshot(session.id, {
+          timestamp: Date.now(),
+          filePath: res.filePath,
+          width: res.width ?? 0,
+          height: res.height ?? 0,
+          sizeBytes: res.sizeBytes ?? 0,
+          trigger,
+          appName: frontmostSnap.appName,
+          windowTitle: safeTitle,
+          diffPct: typeof res.diffPct === "number" ? res.diffPct : null,
+          windowBounds: res.windowBounds ?? null
+        });
+        if (safeTitle) {
+          this.store.insertEvent(session.id, {
+            timestamp: Date.now(),
+            kind: "window_title",
+            appName: frontmostSnap.appName,
+            data: { title: safeTitle, source: "ax" }
+          });
+        }
+        if (res.documentPath) {
+          this.store.insertEvent(session.id, {
+            timestamp: Date.now(),
+            kind: "file_context",
+            appName: frontmostSnap.appName,
+            data: { documentPath: redactSensitiveText(res.documentPath).redacted, windowTitle: safeTitle }
+          });
+        }
+        if (shouldRunOcr && Array.isArray(res.ocrLines) && res.ocrLines.length > 0) {
+          this.processOcrOutput(snapId, session.id, JSON.stringify({ text: res.ocrText || "", lines: res.ocrLines }));
+        }
+        this.captureFailures = 0;
+        this.captureNextAllowedAt = 0;
+      } catch (err) {
+        this.captureFailures = Math.min(this.captureFailures + 1, 16);
+        const backoffMs = Math.min(30000, 500 * Math.pow(2, this.captureFailures - 1));
+        this.captureNextAllowedAt = Date.now() + backoffMs;
+        if (this.captureFailures <= 3) {
+          console.error(`[ActivityRecorder] OtusAgent capture failed (${this.captureFailures}/16):`, err);
+        }
+      } finally {
+        this.captureInFlight = false;
+      }
+      return;
+    }
+
     const tmpPath = path.join(this.config.tmpDir, `cap_${Date.now()}.jpg`);
     try {
       // 1. 系统原生静音截图
@@ -873,7 +1013,6 @@ export class ActivityRecorderService {
 
       // 2. 图像哈希判重 (避免连续多张一模一样的静止帧)
       // 心跳抓拍豁免：即使画面完全静止也保留快照，确保心跳会话不会退化为 0 快照空壳
-      const isHeartbeat = trigger === "heartbeat";
       const fileBuf = fs.readFileSync(tmpPath);
       const hashHex = crypto.createHash("md5").update(fileBuf).digest("hex");
       if (!isHeartbeat && this.prevHashHex === hashHex) {
@@ -881,10 +1020,9 @@ export class ActivityRecorderService {
         return;
       }
 
-      // 2.1 原生三级图像差分过滤（对齐 Alma 的 isDuplicate 实现）
-      //   ① 32-bin 归一化灰度直方图 + 巴氏距离：捕捉整体亮度分布变化
-      //   ② 像素级容差比对（160x90 缩略图）：过滤光标闪烁、时钟跳秒、抗锯齿抖动等局部微变
-      // 只有两级都判定为「变化」时才保留快照，同样豁免心跳触发
+      // 2.1 原生三级图像差分过滤（对齐 Alma + 8×5 局部网格最大差分）
+      // 同样豁免心跳触发；有变化时解析 stdout 中的 diffPct 供关键帧晋升与 Dossier 精选配图使用
+      let diffPct: number | null = null;
       if (
         !isHeartbeat &&
         this.prevSnapshotPath &&
@@ -892,16 +1030,29 @@ export class ActivityRecorderService {
         fs.existsSync(this.imgDiffBinPath)
       ) {
         try {
-          // otus-diff 退出码 0 代表画面高度相似 (duplicate)，退出码 1 代表有显著画面变化 (changed)
-          execSync(
-            `"${this.imgDiffBinPath}" "${this.prevSnapshotPath}" "${tmpPath}" ` +
-              `${this.config.histogramChangeThreshold} ${this.config.pixelDiffThreshold} ${this.config.pixelTolerance}`,
-            { stdio: "pipe" }
+          // otus-diff 退出码 0 代表高度相似 (duplicate)，退出码 1 代表有显著画面变化 (changed)
+          execFileSync(
+            this.imgDiffBinPath,
+            [
+              this.prevSnapshotPath,
+              tmpPath,
+              String(this.config.histogramChangeThreshold),
+              String(this.config.pixelDiffThreshold),
+              String(this.config.pixelTolerance),
+              String(this.config.tiledDiffThreshold)
+            ],
+            { stdio: "pipe", encoding: "utf-8" }
           );
           fs.unlinkSync(tmpPath);
           return;
-        } catch {
-          // 退出码非 0 说明检测到实质画面变动，正常进入后续持久化与识别流程
+        } catch (diffErr: any) {
+          // 退出码非 0 说明检测到实质画面变动，解析 diffPct
+          const out = String(diffErr?.stdout || "");
+          const m = /^changed:([0-9.]+)/.exec(out.trim());
+          if (m) {
+            const parsed = Number(m[1]);
+            if (Number.isFinite(parsed)) diffPct = Math.max(0, Math.min(1, parsed));
+          }
           // 方案 B：记录"画面实质变化"时间，供长任务活跃判定使用
           this.lastVisualActivityAt = Date.now();
         }
@@ -946,7 +1097,8 @@ export class ActivityRecorderService {
         trigger,
         appName: frontmostSnap.appName,
         windowTitle,
-        hashHex
+        hashHex,
+        diffPct
       });
 
       // 4.1 同步写一条 window_title 事件（非浏览器 App），供分析与报告层读取窗口上下文。
@@ -1004,38 +1156,272 @@ export class ActivityRecorderService {
     if (!fs.existsSync(this.ocrBinPath)) return;
     try {
       const langs = this.config.ocrLanguages.join(",");
-      const rawText = execSync(`"${this.ocrBinPath}" "${imgPath}" "${langs}"`, {
+      const rawOut = execFileSync(this.ocrBinPath, [imgPath, langs, "--json"], {
         encoding: "utf-8",
         maxBuffer: 10 * 1024 * 1024
       }).trim();
 
-      if (rawText && rawText.length > 5) {
-        // 原生 PII 脱敏 (自动识别并遮蔽私钥、各类 API Key、Token)
-        const { redacted, hits } = redactSensitiveText(rawText);
-        const hitCount = Object.values(hits).reduce((a, b) => a + b, 0);
-        if (hitCount > 0) {
-          console.log(`[ActivityRecorder] Redacted ${hitCount} sensitive token(s) from snapshot ${snapId}`);
-        }
-        this.store.insertOcrFrame(snapId, sessionId, redacted);
-      }
+      this.processOcrOutput(snapId, sessionId, rawOut);
     } catch (err) {
       console.error("[ActivityRecorder] OCR failed for snapshot:", snapId, err);
     }
   }
 
-  // 浏览器穿透
+  /**
+   * 处理 OCR 输出：
+   *   1) 文本层始终对「完整多行原文」做脱敏（确保跨行 PRIVATE_KEY 等正则100%生效）；
+   *   2) 坐标层同时定位单行命中与多行私钥块覆盖的所有行 boundingBox。
+   */
+  public processOcrOutput(snapId: string, sessionId: string, rawOut: string): { text: string; sensitiveBoxes: Array<{ kind: string; x: number; y: number; w: number; h: number }> } {
+    let fullText = "";
+    const sensitiveBoxes: Array<{ kind: string; x: number; y: number; w: number; h: number }> = [];
+
+    try {
+      const parsed = JSON.parse(rawOut) as {
+        text?: string;
+        lines?: Array<{ text?: string; box?: [number, number, number, number] }>;
+      };
+      if (parsed && Array.isArray(parsed.lines)) {
+        const lineEntries = parsed.lines
+          .map((l) => ({
+            text: String(l?.text || ""),
+            box: Array.isArray(l?.box) && l.box.length === 4 ? (l.box as [number, number, number, number]) : null
+          }))
+          .filter((l) => l.text.length > 0);
+
+        const joinedRaw = lineEntries.map((l) => l.text).join("\n");
+        fullText = redactSensitiveText(joinedRaw).redacted.trim();
+
+        // 标记单行敏感命中与多行 PRIVATE_KEY 块覆盖的所有行
+        // 避免代码编辑器中出现的 regex 字面量（无 END）把下半屏全部误模糊：
+        //   - 若存在配对 END：覆盖 BEGIN..END 全部行；
+        //   - 若无配对 END：仅对 BEGIN 行本身及其紧邻的 base64 密文行打码。
+        let inPrivateKeyBlock = false;
+        let hasClosingEnd = false;
+        for (let i = 0; i < lineEntries.length; i++) {
+          const entry = lineEntries[i];
+          const isBegin = /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(entry.text);
+          const isEnd = /-----END [A-Z ]*PRIVATE KEY-----/.test(entry.text);
+          if (isBegin && !inPrivateKeyBlock) {
+            inPrivateKeyBlock = true;
+            hasClosingEnd = lineEntries.slice(i + 1).some((l) => /-----END [A-Z ]*PRIVATE KEY-----/.test(l.text));
+          }
+
+          if (inPrivateKeyBlock) {
+            const looksLikeKeyBody = /^[A-Za-z0-9+/=]{16,}$/.test(entry.text.trim());
+            if (isBegin || isEnd || hasClosingEnd || looksLikeKeyBody) {
+              if (entry.box) {
+                const [x, y, w, h] = entry.box;
+                sensitiveBoxes.push({ kind: "PRIVATE_KEY", x, y, w, h });
+              }
+              if (isEnd) {
+                inPrivateKeyBlock = false;
+                hasClosingEnd = false;
+              }
+              continue;
+            }
+            // 无配对 END 且遇到非密文行（如代码/正则字面量），提前闭合块
+            inPrivateKeyBlock = false;
+            hasClosingEnd = false;
+          }
+
+          const { hits } = redactSensitiveText(entry.text);
+          const hitKinds = Object.keys(hits);
+          if (hitKinds.length > 0 && entry.box) {
+            const [x, y, w, h] = entry.box;
+            sensitiveBoxes.push({ kind: hitKinds.join("+"), x, y, w, h });
+          }
+        }
+      } else if (typeof parsed?.text === "string") {
+        fullText = redactSensitiveText(parsed.text).redacted.trim();
+      } else {
+        fullText = redactSensitiveText(rawOut).redacted.trim();
+      }
+    } catch {
+      fullText = redactSensitiveText(rawOut).redacted.trim();
+    }
+
+    if (sensitiveBoxes.length > 0) {
+      this.store.setSnapshotSensitiveBoxes(snapId, sensitiveBoxes);
+      console.log(`[ActivityRecorder] Redacted ${sensitiveBoxes.length} sensitive box(es) in snapshot ${snapId}`);
+    }
+
+    if (fullText && fullText.length > 5) {
+      this.store.insertOcrFrame(snapId, sessionId, fullText);
+    }
+
+    return { text: fullText, sensitiveBoxes };
+  }
+
+  /**
+   * 确定性 Git Commit 信号采集：仅在会话闭合时检查 gitWatchRoots 下
+   * `.git/logs/HEAD` 在本次会话时间窗内有更新的仓库（零后台轮询开销）。
+   * - 使用 execFileSync 参数数组杜绝命令注入；
+   * - 使用 %x09 真正输出 Tab 分隔符；
+   * - 按 (repoPath, hash) 跨会话去重，避免重叠窗口重复插入。
+   */
+  public collectGitCommitsForSession(sess: ActivitySession): number {
+    const roots = this.config.gitWatchRoots || [];
+    if (roots.length === 0) return 0;
+    const sinceMs = sess.startedAt - 60_000;
+    const untilMs = (sess.endedAt ?? Date.now()) + 10_000;
+    const sinceSec = Math.floor(sinceMs / 1000);
+    const untilSec = Math.ceil(untilMs / 1000);
+    let inserted = 0;
+
+    for (const root of roots) {
+      if (!fs.existsSync(root)) continue;
+      let entries: fs.Dirent[] = [];
+      try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { continue; }
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        const repoPath = path.join(root, ent.name);
+        const gitPath = path.join(repoPath, ".git");
+        try {
+          if (!fs.existsSync(gitPath)) continue;
+          const headLog = path.join(gitPath, "logs", "HEAD");
+          if (fs.existsSync(headLog)) {
+            const mtime = fs.statSync(headLog).mtimeMs;
+            if (mtime < sinceMs) continue;
+          }
+          const branch = execFileSync("git", ["-C", repoPath, "rev-parse", "--abbrev-ref", "HEAD"], {
+            encoding: "utf-8",
+            timeout: 1500,
+            stdio: ["ignore", "pipe", "ignore"]
+          }).trim();
+          const logOut = execFileSync(
+            "git",
+            ["-C", repoPath, "log", `--since=${sinceSec}`, `--until=${untilSec}`, "--pretty=format:%h%x09%ct%x09%s", "--shortstat", "-n", "20"],
+            { encoding: "utf-8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }
+          ).trim();
+          if (!logOut) continue;
+          for (const block of logOut.split(/\n\n+/)) {
+            const lines = block.trim().split("\n");
+            const parts = lines[0].split("\t");
+            if (parts.length < 3) continue;
+            const [hash, ctStr, ...subjectRest] = parts;
+            const subject = subjectRest.join("\t");
+            const dedupKey = `${repoPath}:${hash}`;
+            if (this.recordedGitCommits.has(dedupKey) || this.store.hasGitCommitEvent(repoPath, hash)) {
+              this.recordedGitCommits.add(dedupKey);
+              continue;
+            }
+            this.recordedGitCommits.add(dedupKey);
+            const files = lines.slice(1).join(" ").trim();
+            this.store.insertEvent(sess.id, {
+              timestamp: Number(ctStr) * 1000 || Date.now(),
+              kind: "git_commit",
+              appName: "Git",
+              data: {
+                repo: ent.name,
+                repoPath,
+                branch,
+                hash,
+                subject: redactSensitiveText(subject).redacted,
+                files
+              }
+            });
+            inserted++;
+          }
+        } catch {}
+      }
+    }
+    return inserted;
+  }
+
+  // 浏览器穿透（常驻 NSAppleScript 通道：stdin base64 脚本 -> stdout JSON 回复）
   private startBrowserTabRunner(): void {
     if (!fs.existsSync(this.browserTabBinPath)) return;
     try {
       const proc = spawn(this.browserTabBinPath, [], { stdio: ["pipe", "pipe", "pipe"] });
       this.browserTabProc = proc;
+      this.browserBuffer = "";
+      this.browserResolvers = [];
+
+      proc.stdout?.on("data", (chunk: Buffer) => {
+        this.browserBuffer += chunk.toString("utf-8");
+        const lines = this.browserBuffer.split("\n");
+        this.browserBuffer = lines.pop() ?? "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const resolve = this.browserResolvers.shift();
+          if (!resolve) continue;
+          try {
+            resolve(JSON.parse(trimmed));
+          } catch {
+            resolve({ ok: false, error: "bad_json" });
+          }
+        }
+      });
+
+      proc.stderr?.on("data", (chunk: Buffer) => {
+        const msg = chunk.toString("utf-8").trim();
+        if (msg) console.error("[ActivityRecorder:BrowserTab stderr]", msg);
+      });
 
       proc.on("exit", () => {
         this.browserTabProc = null;
+        const pending = this.browserResolvers;
+        this.browserResolvers = [];
+        for (const r of pending) r({ ok: false, error: "helper_exited" });
+        if (this.isRunning && !this.browserRestartTimer) {
+          this.browserRestartTimer = setTimeout(() => {
+            this.browserRestartTimer = null;
+            if (this.isRunning) this.startBrowserTabRunner();
+          }, 5000);
+        }
       });
     } catch (err) {
       console.warn("[ActivityRecorder] Browser tab helper unavailable:", err);
     }
+  }
+
+  private runBrowserAppleScript(script: string, timeoutMs: number = 1500): Promise<{ ok: boolean; out?: string; code?: number; error?: string }> {
+    if (this.agentClient && this.agentClient.isRunning()) {
+      return this.agentClient.runAppleScript(script, timeoutMs);
+    }
+    if (!this.browserTabProc || !this.browserTabProc.stdin) {
+      return Promise.resolve({ ok: false, error: "helper_not_running" });
+    }
+    // 单飞行锁：native/browser-tab.swift 是单线程同步执行 NSAppleScript，
+    // 并发排队会导致串联超时与响应错位。
+    if (this.browserInFlight) {
+      return Promise.resolve({ ok: false, error: "busy" });
+    }
+    this.browserInFlight = true;
+    return new Promise((resolve) => {
+      let settled = false;
+      const resolver = (resp: { ok: boolean; out?: string; code?: number; error?: string }) => {
+        clearTimeout(timer);
+        done(resp);
+      };
+      const done = (v: { ok: boolean; out?: string; code?: number; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        this.browserInFlight = false;
+        const idx = this.browserResolvers.indexOf(resolver);
+        if (idx >= 0) this.browserResolvers.splice(idx, 1);
+        resolve(v);
+      };
+      const timer = setTimeout(() => {
+        // 超时后单线程 runner 可能卡死在 AppleScript 调用中：重启进程防止后续回复错位
+        if (this.browserTabProc) {
+          try { this.browserTabProc.kill("SIGKILL"); } catch {}
+        }
+        done({ ok: false, error: "timeout" });
+      }, timeoutMs);
+
+      this.browserResolvers.push(resolver);
+
+      try {
+        const b64 = Buffer.from(script, "utf-8").toString("base64");
+        this.browserTabProc!.stdin!.write(b64 + "\n");
+      } catch (err: any) {
+        clearTimeout(timer);
+        done({ ok: false, error: String(err?.message || err) });
+      }
+    });
   }
 
   private isBrowserFrontmost(): boolean {
@@ -1053,42 +1439,53 @@ export class ActivityRecorderService {
     if (!this.isBrowserFrontmost()) {
       return;
     }
+    const app = this.frontmost.appName;
     // 该浏览器仍在冷却期内则跳过；冷却结束后自动恢复探测并重置计数
-    const cooldownUntil = this.browserPollDisabledUntil.get(this.frontmost.appName);
+    const cooldownUntil = this.browserPollDisabledUntil.get(app);
     if (cooldownUntil !== undefined) {
       if (Date.now() < cooldownUntil) return;
-      this.browserPollDisabledUntil.delete(this.frontmost.appName);
-      this.browserPollFailures.delete(this.frontmost.appName);
-      console.log(`[ActivityRecorder] 浏览器轮询对 ${this.frontmost.appName} 恢复尝试`);
+      this.browserPollDisabledUntil.delete(app);
+      this.browserPollFailures.delete(app);
+      console.log(`[ActivityRecorder] 浏览器轮询对 ${app} 恢复尝试`);
     }
 
-    // AppleScript 字符串字面量转义：只有 `"` 和 `\` 需要处理，且必须先转义反斜杠。
-    // 虽然 appName 目前受 isBrowserAppName 白名单约束（六个固定浏览器名），
-    // 但白名单用 includes 做子串匹配，理论上仍可能放进带引号的名字；
-    // 转义成本几乎为零，不做等于把正确性押在另一个函数上。
-    const safeAppName = this.frontmost.appName.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-    const script = `
-      tell application "${safeAppName}"
-        if (count of windows) > 0 then
-          set currentTab to active tab of front window
-          return (URL of currentTab) & "|||" & (title of currentTab)
-        end if
-      end tell
-    `;
+    // Firefox 不暴露标准 AppleScript tab API，直接跳过避免无谓报错
+    if (app.toLowerCase().includes("firefox")) return;
+
+    // AppleScript 字符串字面量转义
+    const safeAppName = app.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const isSafari = app.toLowerCase().includes("safari");
+    const script = isSafari
+      ? `
+        tell application "${safeAppName}"
+          if (count of windows) > 0 then
+            set currentTab to current tab of front window
+            return (URL of currentTab) & "|||" & (name of currentTab)
+          end if
+        end tell
+      `
+      : `
+        tell application "${safeAppName}"
+          if (count of windows) > 0 then
+            set currentTab to active tab of front window
+            return (URL of currentTab) & "|||" & (title of currentTab)
+          end if
+        end tell
+      `;
 
     try {
-      const out = execSync(`osascript -e '${script.replace(/'/g, "'\\''")}'`, {
-        encoding: "utf-8",
-        timeout: 1000
-      }).trim();
+      const resp = await this.runBrowserAppleScript(script, 1500);
+      if (!resp.ok) {
+        throw new Error(resp.error || `AppleScript error (${resp.code ?? 0})`);
+      }
+      const out = (resp.out || "").trim();
 
       // 轮询成功，清零失败计数
-      this.browserPollFailures.delete(this.frontmost.appName);
+      this.browserPollFailures.delete(app);
 
       if (out && out.includes("|||")) {
         const [url, title] = out.split("|||");
         if (url && url.startsWith("http")) {
-          const app = this.frontmost.appName;
           const cleanUrl = url.trim();
           const cleanTitle = (title || "").trim();
 
@@ -1120,13 +1517,11 @@ export class ActivityRecorderService {
       }
     } catch (err: any) {
       // 连续失败 3 次的 App 自禁用轮询，避免反复报错刷屏（如浏览器未启动或权限缺失）
-      const app = this.frontmost.appName;
       const failures = (this.browserPollFailures.get(app) ?? 0) + 1;
       this.browserPollFailures.set(app, failures);
       if (failures >= 3) {
         // 指数退避：2 → 4 → 8 → 16 → 32 分钟封顶。
-        // strikes 封顶在 5，避免长时间失败后 2^failures 爆炸。
-        const strikes = Math.min(failures - 2, 5); // 3次失败 -> 1, 4次 -> 2, ...
+        const strikes = Math.min(failures - 2, 5);
         const cooldownMs = Math.min(2 * 60_000 * Math.pow(2, strikes - 1), 60 * 60_000);
         this.browserPollDisabledUntil.set(app, Date.now() + cooldownMs);
         console.warn(

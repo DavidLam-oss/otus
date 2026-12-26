@@ -1,6 +1,6 @@
 import { ActivityStore } from "./store.ts";
 import type { ActivitySession } from "./store.ts";
-import { defaultConfig, isUserApp } from "./config.ts";
+import { defaultConfig, getLocalDateKey, isUserApp } from "./config.ts";
 import type { OtusConfig } from "./config.ts";
 import { redactSensitiveText } from "./redactor.ts";
 
@@ -279,7 +279,12 @@ export class ActivityAnalyzer {
    */
   private verifyProjectEvidence(
     parsed: any,
-    ctx: { ocrSnippets: string[]; browserVisits: { url: string; title: string }[]; appsUsed: string[] }
+    ctx: {
+      ocrSnippets: string[];
+      browserVisits: { url: string; title: string }[];
+      windowTitles?: string[];
+      appsUsed: string[];
+    }
   ): string | null {
     const claimed = typeof parsed.project === "string" ? parsed.project.trim() : "";
     if (!claimed) return null;
@@ -307,6 +312,7 @@ export class ActivityAnalyzer {
       [
         ...ctx.ocrSnippets,
         ...ctx.browserVisits.map((v) => `${v.url} ${v.title}`),
+        ...(ctx.windowTitles || []),
         ...ctx.appsUsed
       ].join("\n")
     );
@@ -368,15 +374,69 @@ export class ActivityAnalyzer {
       prev = t;
     }
 
-    // 按字符预算截断，避免超出 LLM 上下文
-    const out: string[] = [];
-    let used = 0;
-    for (const t of deduped) {
-      if (used + t.length > this.config.ocrCharBudget && out.length > 0) break;
-      out.push(t);
-      used += t.length;
+    // 按首尾锚定 + 中间变化峰值采样，避免长会话单向砍尾丢掉最终修复与结论
+    return this.selectOcrWithinBudget(deduped, this.config.ocrCharBudget);
+  }
+
+  /**
+   * 在总字符预算内选取 OCR 片段：
+   *   - 未超预算：原样全部保留；
+   *   - 超预算：前 30% 给首段（问题起点）、后 40% 给尾段（修复/验证/提交结果）、
+   *     中间 30% 按与相邻帧的文本差异度挑峰值帧，最后按时间序拼回。
+   */
+  public selectOcrWithinBudget(deduped: string[], budget: number): string[] {
+    if (deduped.length === 0) return [];
+    const totalChars = deduped.reduce((acc, s) => acc + s.length, 0);
+    if (totalChars <= budget) return deduped;
+
+    const headBudget = Math.floor(budget * 0.3);
+    const tailBudget = Math.floor(budget * 0.4);
+    const midBudget = Math.max(0, budget - headBudget - tailBudget);
+
+    const chosen = new Set<number>();
+
+    // 1. 首段锚定
+    let headUsed = 0;
+    for (let i = 0; i < deduped.length; i++) {
+      const len = deduped[i].length;
+      if (headUsed + len > headBudget && chosen.size > 0) break;
+      chosen.add(i);
+      headUsed += len;
+      if (headUsed >= headBudget) break;
     }
-    return out;
+
+    // 2. 尾段锚定（从最后一帧往前取）
+    let tailUsed = 0;
+    let tailAdded = 0;
+    for (let i = deduped.length - 1; i >= 0; i--) {
+      if (chosen.has(i)) continue;
+      const len = deduped[i].length;
+      if (tailUsed + len > tailBudget && tailAdded > 0) break;
+      chosen.add(i);
+      tailUsed += len;
+      tailAdded++;
+      if (tailUsed >= tailBudget) break;
+    }
+
+    // 3. 中间变化峰值抽样
+    if (midBudget > 0) {
+      const midCandidates: Array<{ idx: number; novelty: number }> = [];
+      for (let i = 1; i < deduped.length - 1; i++) {
+        if (chosen.has(i)) continue;
+        const novelty = 1 - this.textSimilarity(deduped[i], deduped[i - 1]);
+        midCandidates.push({ idx: i, novelty });
+      }
+      midCandidates.sort((a, b) => b.novelty - a.novelty);
+      let midUsed = 0;
+      for (const c of midCandidates) {
+        const len = deduped[c.idx].length;
+        if (midUsed + len > midBudget) continue;
+        chosen.add(c.idx);
+        midUsed += len;
+      }
+    }
+
+    return [...chosen].sort((a, b) => a - b).map((i) => deduped[i]);
   }
 
   /**
@@ -427,16 +487,32 @@ export class ActivityAnalyzer {
     // 1. 抽取该 session 的 OCR 抽稀片段
     const ocrSnippets = this.extractOcrSnippets(session.id);
 
-    // 2. 抽取浏览器活跃访问与窗口标题
-    const events = this.store.listEvents(session.id, 200);
+    // 2. 抽取浏览器活跃访问与窗口标题（event 表 + snapshots.window_title 合并去重）
+    const events = this.store.listEvents(session.id, 300);
     const browserVisits: { url: string; title: string }[] = [];
     const seenUrls = new Set<string>();
+    const windowTitles: string[] = [];
+    const seenTitles = new Set<string>();
+    const addWindowTitle = (raw: any) => {
+      const t = String(raw || "").replace(/\s+/g, " ").trim();
+      if (!t || seenTitles.has(t) || windowTitles.length >= 20) return;
+      seenTitles.add(t);
+      windowTitles.push(t.slice(0, 120));
+    };
+
     for (const ev of events) {
       if (ev.kind === "browser_visit" && ev.data?.url && !seenUrls.has(ev.data.url)) {
         seenUrls.add(ev.data.url);
-        browserVisits.push({ url: ev.data.url, title: ev.data.title || "" });
-        if (browserVisits.length >= 30) break;
+        if (browserVisits.length < 30) {
+          browserVisits.push({ url: ev.data.url, title: ev.data.title || "" });
+        }
+        if (ev.data.title) addWindowTitle(ev.data.title);
+      } else if (ev.kind === "window_title" && ev.data?.title) {
+        addWindowTitle(ev.data.title);
       }
+    }
+    for (const snap of this.store.listSnapshotsForSession(session.id, 100)) {
+      if (snap.windowTitle) addWindowTitle(snap.windowTitle);
     }
 
     // 3. 构建用户提示词
@@ -445,6 +521,7 @@ export class ActivityAnalyzer {
       sessionId: session.id,
       durationMinutes: durationMin,
       appsUsed: session.appNames,
+      windowTitles,
       browserVisits,
       ocrSnippets
     };
@@ -480,6 +557,7 @@ export class ActivityAnalyzer {
       const project = this.verifyProjectEvidence(parsed, {
         ocrSnippets,
         browserVisits,
+        windowTitles,
         appsUsed: session.appNames
       });
 
@@ -500,19 +578,43 @@ export class ActivityAnalyzer {
         return "not_worth";
       }
 
+      const normalizedEntities = this.normalizeEntities(parsed.entities);
+      const memoryCandidates: string[] = Array.isArray(parsed.memoryCandidates)
+        ? parsed.memoryCandidates.map((c: any) => String(c || "").trim()).filter(Boolean)
+        : [];
+      const decisionNotes: string[] = Array.isArray(normalizedEntities.decisions)
+        ? normalizedEntities.decisions.map((d: any) => String(d || "").trim()).filter(Boolean)
+        : [];
+
       this.store.setSessionAnalysis(session.id, {
         status: "analyzed",
         title: parsed.title || "日常专注折腾",
         description: parsed.description || null,
         model: this.config.analysisModel,
-        worthMemory: Array.isArray(parsed.memoryCandidates) && parsed.memoryCandidates.length > 0,
+        worthMemory: memoryCandidates.length > 0 || decisionNotes.length > 0,
         worthKnowledge: !!parsed.worthKnowledge,
         isMeeting: !!parsed.isMeeting,
-        entities: this.normalizeEntities(parsed.entities),
+        entities: normalizedEntities,
         topics: Array.isArray(parsed.topics) ? parsed.topics : [],
         project,
         highlights: Array.isArray(parsed.highlights) ? parsed.highlights : []
       });
+
+      // Phase 0：真正持久化 LLM 产出的 memoryCandidates 与 decisions（入库前脱敏）
+      const dateKey = getLocalDateKey(new Date(session.startedAt));
+      const notesToSave: Array<{ kind: "candidate" | "decision"; content: string; evidence?: string | null }> = [];
+      for (const c of memoryCandidates) {
+        notesToSave.push({ kind: "candidate", content: redactSensitiveText(c).redacted });
+      }
+      for (const d of decisionNotes) {
+        notesToSave.push({ kind: "decision", content: redactSensitiveText(d).redacted });
+      }
+      if (notesToSave.length > 0) {
+        this.store.replaceMemoryNotesForSession(session.id, dateKey, project, notesToSave);
+      }
+
+      // Phase 1：自动晋升该会话关键帧（首/尾稳定帧、高差分帧、报错/提交/测试帧）
+      this.store.promoteSessionKeyframes(session.id);
 
       return "analyzed";
     } catch (err: any) {

@@ -44,39 +44,10 @@ export class ReportRenderer {
     const [year, month, day] = targetDate.split("-").map(Number);
     const startOfDay = new Date(year, month - 1, day, 0, 0, 0, 0).getTime();
     const endOfDay = new Date(year, month - 1, day + 1, 0, 0, 0, 0).getTime();
-    const TOPIC_NAMES: Record<string, string> = {
-      "antigravity": "Antigravity",
-      "obsidian-wechat-converter": "微信排版插件",
-      "obsidian": "Obsidian",
-      "wechat": "微信生态",
-      "google chrome": "Chrome 检索",
-      "google_chrome": "Chrome 检索",
-      "chrome": "Chrome 检索",
-      "otus": "Otus 研发",
-      "ghostty": "Ghostty 终端",
-      "comet": "Comet 浏览",
-      "magpie": "Magpie 路由",
-      "noterelay": "NoteRelay",
-      "domains": "域名服务",
-      "misc": "其他零碎"
-    };
-
-    const getDisplayName = (key: string, rawName: string): string => {
-      const lower = key.toLowerCase();
-      if (TOPIC_NAMES[lower]) return TOPIC_NAMES[lower];
-      if (/[\u4e00-\u9fa5]/.test(rawName)) return rawName;
-      return rawName.charAt(0).toUpperCase() + rawName.slice(1);
-    };
-
     const allSessions = this.store.listSessions({ since: startOfDay, until: endOfDay, limit: 2000 });
-    const analyzedSessions = allSessions.filter((s) => {
-      if (s.analysisStatus !== "analyzed") return false;
-      const app = (s.appNames[0] || "").toLowerCase();
-      if (!isUserApp(app)) return false;
-      const title = (s.analysisTitle || "").toLowerCase();
-      if (title.startsWith("loginwindow") || title.startsWith("idle /") || title.includes("系统锁屏闲置")) return false;
-      return true;
-    });
+    const nowMs = Date.now();
+    const effectiveDurMs = (s: { startedAt: number; endedAt?: number | null; durationMs?: number | null }) =>
+      s.endedAt ? (s.durationMs || Math.max(0, s.endedAt - s.startedAt)) : Math.max(0, nowMs - s.startedAt);
 
     // 3. 构建 rawSlots (每条 [hour, minute, durationMinutes])
     const rawSlots: [number, number, number][] = [];
@@ -84,36 +55,50 @@ export class ReportRenderer {
       const d = new Date(sess.startedAt);
       const h = d.getHours();
       const m = d.getMinutes();
-      const durMin = Math.max(1, Math.round((sess.durationMs || 0) / 60000));
+      const durMin = Math.max(1, Math.round(effectiveDurMs(sess) / 60000));
       rawSlots.push([h, m, durMin]);
     }
 
-    // 4. 计算各主题时长聚合，生成 themes 与 labels 字典
-    const themeDurationMap = new Map<string, { name: string; minutes: number }>();
-    for (const sess of analyzedSessions) {
-      const dur = Math.max(1, Math.round((sess.durationMs || 0) / 60000));
-      const key = (sess.project || sess.topics?.[0] || sess.appNames[0] || "misc")
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]/g, "_");
-      const rawName = sess.project || sess.topics?.[0] || sess.appNames[0] || "其他零碎";
-      const displayName = getDisplayName(key, rawName);
+    // 4. 单一事实源：优先直接消费 summarizer 产出的 dayIr（彻底消除双轨分裂）
+    //    仅当历史缓存尚无 dayIr 时，按会话最小口径回退聚合。
+    const dayIr = reportData.dayIr;
+    const rawThemes: Array<{ id: string; name: string; minutes: number }> = [];
+    const tlData: [string, string, string, string][] = [];
 
-      const current = themeDurationMap.get(key) || { name: displayName, minutes: 0 };
-      current.minutes += dur;
-      themeDurationMap.set(key, current);
+    if (dayIr && Array.isArray(dayIr.themes) && dayIr.themes.length > 0) {
+      for (const th of dayIr.themes) {
+        rawThemes.push({ id: th.id, name: th.name, minutes: th.minutes });
+      }
+      rawThemes.sort((a, b) => b.minutes - a.minutes);
+    } else {
+      const analyzedSessions = allSessions.filter((s) => {
+        if (s.analysisStatus !== "analyzed") return false;
+        const app = (s.appNames[0] || "").toLowerCase();
+        if (!isUserApp(app)) return false;
+        const title = (s.analysisTitle || "").toLowerCase();
+        if (title.startsWith("loginwindow") || title.startsWith("idle /") || title.includes("系统锁屏闲置")) return false;
+        return true;
+      });
+      const fallbackMap = new Map<string, { id: string; name: string; minutes: number }>();
+      for (const sess of analyzedSessions) {
+        const dur = Math.max(1, Math.round(effectiveDurMs(sess) / 60000));
+        const rawName = sess.project || sess.topics?.[0] || sess.appNames[0] || "其他零碎";
+        const key = rawName.toLowerCase().replace(/[^a-z0-9_-]/g, "_") || "misc";
+        const cur = fallbackMap.get(key) || { id: key, name: rawName, minutes: 0 };
+        cur.minutes += dur;
+        fallbackMap.set(key, cur);
+      }
+      rawThemes.push(...[...fallbackMap.values()].sort((a, b) => b.minutes - a.minutes));
     }
-
-    // 按时长降序排序
-    const sortedThemes = [...themeDurationMap.entries()].sort((a, b) => b[1].minutes - a[1].minutes);
 
     // 约定最多展示 10 个分类：前 9 个主要分类保留，其余合并为「其他零碎」
     const TOP_LIMIT = 9;
     const finalThemesMap = new Map<string, { name: string; minutes: number }>();
     let miscMinutes = 0;
 
-    sortedThemes.forEach(([key, val], idx) => {
-      if (idx < TOP_LIMIT && key !== "misc") {
-        finalThemesMap.set(key, val);
+    rawThemes.forEach((val, idx) => {
+      if (idx < TOP_LIMIT && val.id !== "misc") {
+        finalThemesMap.set(val.id, { name: val.name, minutes: val.minutes });
       } else {
         miscMinutes += val.minutes;
       }
@@ -137,26 +122,38 @@ export class ReportRenderer {
       cssRules.push(`.topic.${cssClass} { background: ${color}22; color: ${color}; border: 1px solid ${color}44; }`);
     }
 
-    // 默认兜底 label
     if (!labels["misc"]) {
       labels["misc"] = ["其他零碎", "t-misc", "#8b949e"];
       cssRules.push(`.topic.t-misc { background: rgba(139,148,158,0.15); color: #8b949e; border: 1px solid rgba(139,148,158,0.3); }`);
     }
 
     // 5. 构建时间线 tlData: [timeStr, durationStr, title, topicKey]
-    const tlData: [string, string, string, string][] = [];
-    for (const s of analyzedSessions) {
-      const d = new Date(s.startedAt);
-      const timeStr = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-      const durMin = Math.max(1, Math.round((s.durationMs || 0) / 60000));
-      const durStr = `${durMin}m`;
-      const fallbackTitle = s.appNames[0] ? `在 ${s.appNames[0]} 中操作` : "日常专注折腾";
-      const title = s.analysisTitle || fallbackTitle;
-      const rawKey = (s.project || s.topics?.[0] || s.appNames[0] || "misc")
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]/g, "_");
-      const topicKey = finalThemesMap.has(rawKey) ? rawKey : "misc";
-      tlData.push([timeStr, durStr, title, topicKey]);
+    if (dayIr && Array.isArray(dayIr.timeline) && dayIr.timeline.length > 0) {
+      for (const item of dayIr.timeline) {
+        const topicKey = finalThemesMap.has(item.themeId) ? item.themeId : "misc";
+        tlData.push([item.startTime, `${item.durationMinutes}m`, item.title, topicKey]);
+      }
+    } else {
+      const analyzedSessions = allSessions.filter((s) => {
+        if (s.analysisStatus !== "analyzed") return false;
+        const app = (s.appNames[0] || "").toLowerCase();
+        if (!isUserApp(app)) return false;
+        const title = (s.analysisTitle || "").toLowerCase();
+        if (title.startsWith("loginwindow") || title.startsWith("idle /") || title.includes("系统锁屏闲置")) return false;
+        return true;
+      });
+      for (const s of analyzedSessions) {
+        const d = new Date(s.startedAt);
+        const timeStr = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+        const durMin = Math.max(1, Math.round(effectiveDurMs(s) / 60000));
+        const fallbackTitle = s.appNames[0] ? `在 ${s.appNames[0]} 中操作` : "日常专注折腾";
+        const title = s.analysisTitle || fallbackTitle;
+        const rawKey = (s.project || s.topics?.[0] || s.appNames[0] || "misc")
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]/g, "_");
+        const topicKey = finalThemesMap.has(rawKey) ? rawKey : "misc";
+        tlData.push([timeStr, `${durMin}m`, title, topicKey]);
+      }
     }
 
     // 6. 读取 template.html
@@ -187,30 +184,41 @@ export class ReportRenderer {
     html = html.replace(/\/\*__OTUS_TL_DATA__\*\/\s*\[\]/g, safeJson(tlData));
     html = html.replace(/\/\*__OTUS_THEMES__\*\/\s*\[\]/g, safeJson(themes));
 
-    // 头部 KPI 指标卡 (100% 实时从 SQLite 会话计算，确保指标、心流热力图与时间线绝对同步)
-    const liveTotalActiveMinutes = Math.round(allSessions.reduce((acc, s) => acc + (s.durationMs || 0), 0) / 60000);
-    const liveAnalyzedCount = analyzedSessions.length;
-    const liveSessionCount = allSessions.length;
-    const liveFilteredCount = Math.max(0, liveSessionCount - liveAnalyzedCount);
+    // 头部 KPI 指标卡（优先使用 dayIr 统计，保证与主题排行、时间线、深度记录 100% 单一口径）
+    const liveTotalActiveMinutes =
+      dayIr?.stats?.totalActiveMinutes ??
+      Math.round(allSessions.reduce((acc, s) => acc + effectiveDurMs(s), 0) / 60000);
+    const liveAnalyzedCount = dayIr?.stats?.analyzedCount ?? tlData.length;
+    const liveSessionCount = dayIr?.stats?.sessionCount ?? allSessions.length;
+    const liveFilteredCount = dayIr?.stats?.filteredCount ?? Math.max(0, liveSessionCount - liveAnalyzedCount);
+    const liveThemeCount = dayIr?.stats?.clusterCount ?? finalThemesMap.size;
 
-    const liveAppDurations = new Map<string, number>();
-    for (const sess of allSessions) {
-      const perApp = this.store.perAppDurationsForSession(sess.id, this.config.idleThresholdMs);
-      if (perApp.size > 0) {
-        for (const [app, ms] of perApp.entries()) {
-          if (!isUserApp(app)) continue;
-          liveAppDurations.set(app, (liveAppDurations.get(app) || 0) + ms);
-        }
-      } else {
-        const app = firstUserApp(sess.appNames);
-        if (isUserApp(app)) {
-          liveAppDurations.set(app, (liveAppDurations.get(app) || 0) + (sess.durationMs || 0));
+    // 优先使用 dayIr.stats.topApps 保持单一口径；缺失时回退实时计算
+    let liveTopAppName: string;
+    let liveTopAppMins: number;
+    if (dayIr?.stats?.topApps && dayIr.stats.topApps.length > 0) {
+      liveTopAppName = dayIr.stats.topApps[0].app;
+      liveTopAppMins = dayIr.stats.topApps[0].minutes;
+    } else {
+      const liveAppDurations = new Map<string, number>();
+      for (const sess of allSessions) {
+        const perApp = this.store.perAppDurationsForSession(sess.id, this.config.idleThresholdMs);
+        if (perApp.size > 0) {
+          for (const [app, ms] of perApp.entries()) {
+            if (!isUserApp(app)) continue;
+            liveAppDurations.set(app, (liveAppDurations.get(app) || 0) + ms);
+          }
+        } else {
+          const app = firstUserApp(sess.appNames);
+          if (isUserApp(app)) {
+            liveAppDurations.set(app, (liveAppDurations.get(app) || 0) + effectiveDurMs(sess));
+          }
         }
       }
+      const liveTopAppEntry = [...liveAppDurations.entries()].sort((a, b) => b[1] - a[1])[0];
+      liveTopAppName = liveTopAppEntry ? liveTopAppEntry[0] : (stats.topApps?.[0]?.app || "Desktop");
+      liveTopAppMins = liveTopAppEntry ? Math.round(liveTopAppEntry[1] / 60000) : (stats.topApps?.[0]?.minutes || 0);
     }
-    const liveTopAppEntry = [...liveAppDurations.entries()].sort((a, b) => b[1] - a[1])[0];
-    const liveTopAppName = liveTopAppEntry ? liveTopAppEntry[0] : (stats.topApps?.[0]?.app || "Desktop");
-    const liveTopAppMins = liveTopAppEntry ? Math.round(liveTopAppEntry[1] / 60000) : (stats.topApps?.[0]?.minutes || 0);
 
     const efficiencyPct = liveSessionCount > 0 ? Math.round((liveAnalyzedCount / liveSessionCount) * 100) : (stats.sessionCount > 0 ? Math.round(((stats.analyzedCount || 0) / stats.sessionCount) * 100) : 100);
 
@@ -234,9 +242,9 @@ export class ReportRenderer {
           <div class="sub-l">${liveFilteredCount} 个闲置已过滤</div>
         </div>
         <div class="stat">
-          <div class="top-row"><span class="n purple">${finalThemesMap.size || stats.clusterCount || 0}</span><span class="badge">THEMES</span></div>
+          <div class="top-row"><span class="n purple">${liveThemeCount}</span><span class="badge">THEMES</span></div>
           <div class="l">核心聚类主题</div>
-          <div class="sub-l">HAC + TF-IDF</div>
+          <div class="sub-l">统一 DayIR</div>
         </div>
         <div class="stat">
           <div class="top-row"><span class="n warn">${liveTopAppName}</span><span class="badge">TOP APP</span></div>

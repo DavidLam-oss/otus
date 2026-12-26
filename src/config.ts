@@ -50,10 +50,11 @@ export interface OtusConfig {
   maxStorageBytes: number;
   targetStorageBytes: number;   // 容量兜底清理的目标水位
 
-  // 三级生命周期保留期（对齐 Alma Vq）
+  // 三级生命周期保留期（面向跨周写作保鲜：hot 7d / warm 30d / cold 60d，关键帧 90d）
   hotRetentionMs: number;
   warmRetentionMs: number;
   coldRetentionMs: number;
+  keyframeRetentionMs: number;
 
   // warm 层重压缩参数（7 天后）
   warmRecompressEnabled: boolean;
@@ -121,10 +122,18 @@ export interface OtusConfig {
   snapshotMaxWidth: number;
   snapshotQuality: number;
 
-  // 三级图像判重参数（对齐 Alma）
+  // 三级图像判重参数（对齐 Alma + 8×5 局部网格最大差分）
   histogramChangeThreshold: number;
   pixelDiffThreshold: number;
   pixelTolerance: number;
+  tiledDiffThreshold: number;
+
+  // 捕获后端（Phase 2b）：'legacy' 使用原有分散 helper；'agent' 使用统一 OtusAgent.app (ScreenCaptureKit + 硬件 HEIC + 内存 OCR)
+  captureBackend: "legacy" | "agent";
+  snapshotFormat: "jpg" | "heic";
+
+  // 确定性工程信号（Git Watcher 扫描根目录，零轮询仅会话闭合时按 mtime 增量检测）
+  gitWatchRoots: string[];
 
   // LLM Config
   llmApiBase: string;
@@ -150,10 +159,11 @@ export const baseConfig: OtusConfig = {
   // 注意别写成「8GB」：GiB 与 GB 差 7%，且这个值是照抄 Alma 的字节数，不是凑整。
   targetStorageBytes: 8053063680,
 
-  // 三级生命周期（对齐 Alma Vq：hotRetentionMs / warmRetentionMs / coldRetentionMs）
-  hotRetentionMs: 86400000,      // 1 天：原图
-  warmRetentionMs: 604800000,    // 7 天：降到 1280×720@40
-  coldRetentionMs: 2592000000,   // 30 天：降到 640×360@30，之后删文件保留 OCR 文本
+  // 三级生命周期（面向写作保鲜：普通帧 hot 7 天 / warm 30 天 / cold 60 天，关键帧原画 90 天）
+  hotRetentionMs: 604800000,      // 7 天：全屏原图保留，覆盖周内折腾 → 周末写稿周期
+  warmRetentionMs: 2592000000,    // 30 天：降到 1280×720@40
+  coldRetentionMs: 5184000000,    // 60 天：之后 soft-purge 删文件，保留元数据与 OCR 文本
+  keyframeRetentionMs: 7776000000, // 90 天：自动关键帧高清原图保鲜期
 
   warmRecompressEnabled: true,
   warmRecompressMaxWidth: 1280,
@@ -224,10 +234,16 @@ export const baseConfig: OtusConfig = {
   snapshotMaxWidth: 2560,
   snapshotQuality: 55,
 
-  // 三级图像判重默认参数（对齐 Alma v0.4.193）
+  // 三级图像判重默认参数（对齐 Alma v0.4.193 + 8×5 局部网格防吞报错弹窗）
   histogramChangeThreshold: 0.05, // 32-bin 直方图巴氏距离阈值
-  pixelDiffThreshold: 0.02,       // 像素差异比例阈值（变动 < 2% 视为重复）
+  pixelDiffThreshold: 0.02,       // 全局像素差异比例阈值
   pixelTolerance: 30,             // 单像素灰度容差
+  tiledDiffThreshold: 0.15,       // 局部 8×5 网格最大变化率阈值
+
+  captureBackend: "legacy",
+  snapshotFormat: "jpg",
+
+  gitWatchRoots: [path.join(homeDir, "Documents/GitHub")],
 
   // 默认对齐本地 Magpie 网关，用户无 Magpie 时可通过 ~/.otus/config.json 或环境变量覆盖为任意 OpenAI 兼容服务
   llmApiBase: "http://127.0.0.1:3425/v1",
@@ -305,6 +321,7 @@ function clampConfig(cfg: OtusConfig): OtusConfig {
     hotRetentionMs: atLeast(cfg.hotRetentionMs, 3600000),
     warmRetentionMs: Math.max(atLeast(cfg.warmRetentionMs, 86400000), atLeast(cfg.hotRetentionMs, 3600000) + 1),
     coldRetentionMs: Math.max(atLeast(cfg.coldRetentionMs, 604800000), atLeast(cfg.warmRetentionMs, 86400000) + 1),
+    keyframeRetentionMs: Math.max(atLeast(cfg.keyframeRetentionMs, 604800000), atLeast(cfg.hotRetentionMs, 3600000)),
     warmRecompressEnabled: cfg.warmRecompressEnabled !== false,
     warmRecompressMaxWidth: roundTo(cfg.warmRecompressMaxWidth, 1280, 160, 4096),
     warmRecompressMaxHeight: roundTo(cfg.warmRecompressMaxHeight, 720, 90, 4096),
@@ -317,6 +334,10 @@ function clampConfig(cfg: OtusConfig): OtusConfig {
     histogramChangeThreshold: clampFloat(cfg.histogramChangeThreshold, 0.05, 0.001, 0.5),
     pixelDiffThreshold: clampFloat(cfg.pixelDiffThreshold, 0.02, 0.001, 0.5),
     pixelTolerance: roundTo(cfg.pixelTolerance, 30, 0, 255),
+    tiledDiffThreshold: clampFloat(cfg.tiledDiffThreshold, 0.15, 0.05, 0.8),
+    captureBackend: cfg.captureBackend === "agent" ? "agent" : "legacy",
+    snapshotFormat: cfg.snapshotFormat === "heic" ? "heic" : "jpg",
+    gitWatchRoots: Array.isArray(cfg.gitWatchRoots) ? cfg.gitWatchRoots : [],
     // 合并窗口：过小则形同虚设，过大可能把不相关工作拼在一起
     mergeGapMs: roundTo(cfg.mergeGapMs, 300000, 60000, 1800000),
     mergeMaxDurationMs: roundTo(cfg.mergeMaxDurationMs, 180000, 30000, 1800000),
